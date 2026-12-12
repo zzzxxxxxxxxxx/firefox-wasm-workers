@@ -7,26 +7,39 @@
 ---
 
 **wisp-rs** is a [Wisp v1.2](https://github.com/MercuryWorkshop/wisp-protocol) server (by `@ading2210`)
-that runs as a Cloudflare Worker. It carries many TCP streams over one `wss://` WebSocket, for clients such
-as [`epoxy-tls`](https://github.com/MercuryWorkshop/epoxy-tls) and [`libcurl.js`](https://github.com/MercuryWorkshop/libcurl-transport). The wire profile, including
-every deviation from Wisp v1.2, is in [PROTOCOL.md](./PROTOCOL.md).
+that runs in a Cloudflare Durable Object behind a Worker entry point. It carries many TCP streams over one
+`wss://` WebSocket, for clients such as [`epoxy-tls`](https://github.com/MercuryWorkshop/epoxy-tls) and
+[`libcurl.js`](https://github.com/MercuryWorkshop/libcurl-transport). The wire profile, including every
+deviation from Wisp v1.2, is in [PROTOCOL.md](./PROTOCOL.md).
 
 > [!WARNING]
 > Early-stage project. Read **Limitations** before relying on it.
 
 ## How it works
 
-* **Ports 80/443 are sniffed.** Plaintext HTTP requests are served with the Worker's `fetch()`, with
-  keep-alive, chunked responses, decoded bodies, separate `Set-Cookie` headers and manual redirects.
-  Everything else (the client's own TLS, WebSocket upgrades, unknown protocols) is passed through raw with
-  `connect()`.
+* **Worker → Durable Object routing.** The Worker validates the path and upgrade, then forwards the request
+  to a named `WispDo` instance. The Durable Object owns the WebSocket session, stream table, connect
+  queue, flow-control state and outbound sockets for its lifetime.
+
+* **Stable location and IP.** `REGION` is used as the Durable Object location hint. `DO_SHARDS=1` sends all
+  WebSockets to one named instance for a stable egress; larger values randomly distribute new WebSockets
+  across named shards in the same region.
+
+* **Every TCP stream uses `connect()`.** HTTP, HTTPS, WebSocket upgrades and unknown protocols are all
+  byte-for-byte raw passthrough. The server never terminates TLS or rewrites HTTP.
+
+* **PYIP fallback.** If the direct connection fails, or closes before its first downstream byte, the stream
+  retries through `PYIP` up to 3 times. Already-sent client bytes are replayed (up to 256 KiB), matching the
+  fallback behavior used by `dowss`.
+
+* **`dowss` transfer tuning.** Direct dials use a 1 s timeout and two concurrent attempts. Uplink payloads
+  coalesce up to 20 KiB; downlink reads 64 KiB, emits Wisp DATA packets up to 32 KiB, and applies
+  WebSocket-buffer backpressure (4 MiB high / 1 MiB low water).
+
+* **Per session:** 6 connect heads each own at most one simultaneous outbound connection. Extra work waits
+  in a bounded queue instead of failing.
   
-* **Other ports** go raw over `connect()`. The server never adds or removes TLS for security.
-  
-* **Per session:** 4 fetch heads and 2 connect heads share the platform's 6 connection tokens. Extra work
-  waits in bounded queues instead of failing.
-  
-* **Budgets:** every `fetch()`/`connect()` counts against the 50-subrequest Free-plan limit, and a
+* **Budgets:** every `connect()` counts against the 50-subrequest Free-plan limit, and a
   deterministic CPU-unit meter tracks the 10 ms Free-plan CPU limit. Before either limit is reached the
   session drains and closes the WebSocket with code **1013**, and clients reconnect for a fresh budget.
   
@@ -35,17 +48,17 @@ every deviation from Wisp v1.2, is in [PROTOCOL.md](./PROTOCOL.md).
 
 ## Limitations
 
-1. **HTTPS to Cloudflare-fronted sites does not work.** epoxy-tls and libcurl.js do TLS in the client, so
-   the Worker must open a raw socket, and `connect()` refuses Cloudflare's own IP ranges. Those streams end
-   with CLOSE `0x48`/`0x44`. HTTPS to other hosts works. This can't be fixed in the Worker.
+1. **Direct HTTPS to Cloudflare-fronted sites is blocked.** `connect()` refuses Cloudflare's own IP ranges.
+   Configure `PYIP` to retry those streams through a compatible proxy; without it they end with CLOSE
+   `0x48`/`0x44`.
    
-3. **47 subrequests per WebSocket session** on the Free plan (each HTTP request on a plain-HTTP stream and
-   each raw connection counts as one). The session then closes with `1013`. **epoxy-tls 2.1.20 does not
+3. **47 subrequests per WebSocket session** on the Free plan (each connect attempt, including a PYIP retry,
+   counts as one). The session then closes with `1013`. **epoxy-tls 2.1.20 does not
    reconnect by itself.** Later requests fail with `MuxTaskEnded` until the app creates a new transport
    (for example by calling bare-mux `setTransport` again). Workers Paid raises the limit (set
    `SUBREQUEST_SOFT_LIMIT` to match your plan).
    
-5. **Raw TCP concurrency is `CONNECT_HEADS` (default 2, max 3).** Further raw streams, which includes every
+5. **Raw TCP concurrency is `CONNECT_HEADS` (default 6, max 6).** Further streams
    HTTPS host, queue. An idle raw stream is closed after 5 s when others are waiting, and after 60 s
    otherwise.
    
@@ -81,13 +94,15 @@ build command that pins an old worker-build (for example `cargo install --locked
 
 | Var | Default | Meaning |
 |---|---|---|
-| `FETCH_HEADS` | 4 (1–4) | concurrent plain-HTTP streams |
-| `CONNECT_HEADS` | 2 (1–3) | concurrent raw TCP streams |
+| `CONNECT_HEADS` | 6 (1–6) | concurrent raw TCP streams |
 | `STREAM_BUFFER_PACKETS` | 128 | per-stream window advertised in CONTINUE |
 | `SUBREQUEST_SOFT_LIMIT` | 47 | session drains at this many subrequests |
 | `CPU_UNITS_SOFT` | 16000 | session drains at this many CPU units (Free-plan calibration) |
 | `PATH_PREFIX` | `/` | required path prefix. Use `wrangler secret put PATH_PREFIX` for a secret path |
-| `DEBUG_STATS` | off | `1` logs one stats line per session (subrequests, CPU units, token high-water mark) |
+| `DEBUG_STATS` | off | `1` logs one stats line per session (subrequests and CPU units) |
+| `REGION` | `wnam` | Durable Object location hint: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `oc`, `afr`, `me` |
+| `DO_SHARDS` | 2 (1–64) | named Durable Object shards; `1` gives the most stable egress, larger values spread WebSockets |
+| `PYIP` | `proxyip.us.cmliussss.net:443` | direct-connect fallback: host, `host:port`, or `.tp<port>` domain suffix |
 
 ## Client compatibility
 
@@ -100,6 +115,6 @@ build command that pins an old worker-build (for example `cargo install --locked
 
 `test/` contains a byte-level Wisp conformance suite and an end-to-end suite that drives the real
 `@mercuryworkshop/epoxy-transport` 3.0.2 / `epoxy-tls` 2.1.20 client. See [test/README.md](./test/README.md).
-`cargo test` runs the unit tests (codec, sniffing, flow control, chunked decoding, policy, limits).
+`cargo test` runs the unit tests (codec, flow control, policy, limits, PYIP parsing).
 
 Developed by Sriail

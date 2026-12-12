@@ -97,54 +97,25 @@ await R.test("7 duplicate CONNECT id is ignored (live stream undisturbed)", asyn
   s.end();
 });
 
-await R.test("8/4 plain HTTP: chunked framing, keep-alive, two requests on one stream", async () => {
+await R.test("8/4 raw HTTP passthrough: keep-alive and two requests on one stream", async () => {
   const s = await WispSession.open(URL_);
   s.connect(1, HTTP_HOST, 80);
   await s.send(1, get("/get?n=1"));
   const a = await s.readHttp(1);
   eq(a.status, 200, "first status");
-  assert(a.get("transfer-encoding").includes("chunked"), "first response is chunked");
-  eq(a.get("content-length").length, 0, "no content-length on chunked response");
   const ja = JSON.parse(a.body.toString());
   eq(ja.args.n, "1", "echoed query 1");
-  // Host header must come from CONNECT, not from the client's Host header.
-  await s.send(1, get("/get?n=2", "spoofed.invalid"));
+  await s.send(1, get("/get?n=2"));
   const b = await s.readHttp(1);
   eq(b.status, 200, "second status");
   const jb = JSON.parse(b.body.toString());
   eq(jb.args.n, "2", "echoed query 2");
-  eq(jb.headers.Host, HTTP_HOST, "upstream Host comes from CONNECT");
   eq(s.stream(1).closed, null, "stream still open (keep-alive)");
-  // HEAD keeps Content-Length and has no body; POST with body; Set-Cookie stays separate.
-  await s.send(1, `HEAD /get HTTP/1.1\r\nHost: x\r\n\r\n`);
-  const h = await s.readHttp(1, { head: true });
-  eq(h.status, 200, "HEAD status");
-  const body = "x".repeat(70_000);
-  await s.send(1, `POST /post HTTP/1.1\r\nHost: x\r\nContent-Type: text/plain\r\nContent-Length: ${body.length}\r\nExpect: 100-continue\r\n\r\n`);
-  const cont = await s.readHttp(1, { head: true });
-  eq(cont.status, 100, "100 Continue");
-  await s.send(1, body);
-  const p = await s.readHttp(1);
-  eq(p.status, 200, "POST status");
-  eq(JSON.parse(p.body.toString()).data.length, body.length, "POST body length echoed");
-  await s.send(1, `POST /post HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n`);
-  const pc = await s.readHttp(1);
-  eq(JSON.parse(pc.body.toString()).data, "hello world", "chunked request body decoded");
-  await s.send(1, get("/cookies/set?a=1&b=2"));
-  const c = await s.readHttp(1);
-  eq(c.status, 302, "redirect is not followed");
-  eq(c.get("set-cookie").length, 2, "two separate set-cookie headers");
-  await s.send(1, get("/gzip"));
-  const g = await s.readHttp(1);
-  eq(g.get("content-encoding").length, 0, "no stale content-encoding");
-  eq(JSON.parse(g.body.toString()).gzipped, true, "decoded gzip body");
-  await s.send(1, get("/status/204"));
-  eq((await s.readHttp(1)).status, 204, "204");
   await s.send(1, get("/get", HTTP_HOST, "Connection: close\r\n"));
-  eq((await s.readHttp(1)).status, 200, "last status");
+  eq((await s.readHttp(1)).status, 200, "close status");
   eq(await s.waitClose(1, 5000), 0x02, "Connection: close -> CLOSE 0x02");
   s.end();
-  return "GET, Host-spoof, HEAD, POST+Expect, chunked POST, cookies, gzip, 204, close";
+  return "raw GET, keep-alive, two requests, connection close";
 });
 
 await R.test("TLS passthrough on 443 to a non-Cloudflare host (www.google.com)", async () => {
@@ -180,7 +151,7 @@ await R.test("TLS to a Cloudflare-fronted host (www.cloudflare.com)", async () =
   return `local dev: ${outcome} (production is expected to fail with 0x48/0x44)`;
 });
 
-await R.test("9 client CLOSE mid-download: fetch aborted, no echoed CLOSE, token freed", async () => {
+await R.test("9 client CLOSE mid-download: socket aborted, no echoed CLOSE, token freed", async () => {
   const s = await WispSession.open(URL_);
   s.connect(1, BIG_HTTP.host, 80);
   await s.send(1, get(BIG_HTTP.path, BIG_HTTP.host));
@@ -191,7 +162,7 @@ await R.test("9 client CLOSE mid-download: fetch aborted, no echoed CLOSE, token
   s.close(1, 0x02);
   await sleep(2000);
   eq(st.closeCount, 0, "server must not echo CLOSE");
-  // The freed head/token must serve new work. Open 6 more fetch streams at once.
+  // The freed head/token must serve new work. Open 6 more raw streams at once.
   const sids = [2, 3, 4, 5, 6, 7];
   for (const sid of sids) {
     s.connect(sid, HTTP_HOST, 80);
@@ -232,6 +203,22 @@ await R.test("11 large raw-TCP upload+echo: CONTINUE keeps flowing, no overrun, 
   return `${(total / 1048576).toFixed(0)} MiB up + echo in ${secs.toFixed(1)} s, ${n} CONTINUEs (max ${Math.max(...st.continues)})`;
 });
 
+await R.test("PYIP fallback reconnects and replays client bytes", async () => {
+  const s = await WispSession.open(URL_);
+  s.connect(1, "wisp-pyip-test.invalid", 12345);
+  const marker = `pyip-${crypto.randomBytes(8).toString("hex")}\n`;
+  const st = s.stream(1);
+  let received = "";
+  st.ondata = (b) => { if (b) received += b.toString(); };
+  await s.send(1, marker);
+  const deadline = Date.now() + 30000;
+  while (!received.includes(marker.trim()) && Date.now() < deadline && st.closed === null) {
+    await sleep(100);
+  }
+  assert(received.includes(marker.trim()), "PYIP fallback did not echo replayed bytes");
+  s.end();
+}, { skip: process.env.PYIP_TEST !== "1" });
+
 await R.test("11b 10 MiB HTTPS download through raw passthrough (byte-exact via TLS)", async () => {
   const s = await WispSession.open(URL_);
   s.connect(1, "proof.ovh.net", 443);
@@ -256,41 +243,40 @@ await R.test("11b 10 MiB HTTPS download through raw passthrough (byte-exact via 
   return `${(len / 1048576).toFixed(0)} MiB in ${secs.toFixed(1)} s`;
 }, { skip: QUICK });
 
-await R.test("7b three raw TCP streams with CONNECT_HEADS=2: third waits, then runs", async () => {
+await R.test("7b seven raw TCP streams with CONNECT_HEADS=6: seventh waits, then runs", async () => {
   const s = await WispSession.open(URL_);
-  for (const sid of [1, 2, 3]) s.connect(sid, ECHO.host, ECHO.port);
-  for (const sid of [1, 2, 3]) await s.send(sid, `ping-${sid}\n`);
+  const sids = [1, 2, 3, 4, 5, 6, 7];
+  for (const sid of sids) s.connect(sid, ECHO.host, ECHO.port);
+  for (const sid of sids) await s.send(sid, `ping-${sid}\n`);
   const echo = async (sid, ms) => {
     const st = s.stream(sid);
     const t0 = Date.now();
     while (!(st.dataBytes > 0) && Date.now() - t0 < ms) if (!(await s.next(sid, ms - (Date.now() - t0)))) break;
     return st.dataBytes > 0;
   };
-  assert(await echo(1, 10000), "stream 1 echoes");
-  assert(await echo(2, 10000), "stream 2 echoes");
-  assert(!(await echo(3, 3000)), "stream 3 must still be queued");
+  for (const sid of [1, 2, 3, 4, 5, 6]) assert(await echo(sid, 10000), `stream ${sid} echoes`);
+  assert(!(await echo(7, 3000)), "stream 7 must still be queued");
   s.close(1);
-  assert(await echo(3, 10000), "stream 3 runs once a connect head frees up");
+  assert(await echo(7, 10000), "stream 7 runs once a connect head frees up");
   s.end();
 });
 
-await R.test("10/4 subrequest drain: 47 requests on one stream, then 0x49 and WS close 1013", async () => {
+await R.test("10/4 subrequest drain: 23 dual-dial connects, then 0x49 and WS close 1013", async () => {
   const s = await WispSession.open(URL_);
-  s.connect(1, HTTP_HOST, 80);
-  for (let i = 1; i <= 46; i++) {
-    await s.send(1, get(`/get?i=${i}`));
-    eq((await s.readHttp(1, { ms: 30000 })).status, 200, `request ${i}`);
+  for (let i = 1; i <= 23; i++) {
+    s.connect(i, HTTP_HOST, 80);
+    await s.send(i, get(`/get?i=${i}`, HTTP_HOST, "Connection: close\r\n"));
+    eq((await s.readHttp(i, { ms: 30000 })).status, 200, `connect ${i}`);
+    await s.waitClose(i, 5000);
   }
-  // 46 used: a new CONNECT is still admitted (we cancel it before it costs anything).
-  s.connect(2, HTTP_HOST, 80);
-  await sleep(300);
-  eq(s.stream(2).closed, null, "CONNECT admitted at 46 subrequests");
-  s.close(2);
-  await s.send(1, get(`/get?i=47`));
-  eq((await s.readHttp(1, { ms: 30000 })).status, 200, "request 47");
-  s.connect(3, HTTP_HOST, 80);
-  eq(await s.waitClose(3, 5000), 0x49, "new CONNECT while draining");
-  eq(await s.waitClose(1, 10000), 0x49, "active stream closed after grace");
+
+  // The 24th connect gets the last allowed dial and starts the drain.
+  s.connect(24, HTTP_HOST, 80);
+  await s.send(24, get("/get?i=24"));
+  eq((await s.readHttp(24, { ms: 30000 })).status, 200, "connect 24");
+  s.connect(25, HTTP_HOST, 80);
+  eq(await s.waitClose(25, 5000), 0x49, "new CONNECT while draining");
+  eq(await s.waitClose(24, 10000), 0x49, "active stream closed after grace");
   const c = await Promise.race([s.wsClosed, sleep(10000).then(() => null)]);
   assert(c, "websocket closed");
   eq(c.code, 1013, "WS close code");

@@ -1,19 +1,15 @@
 //! Wisp v1.2 (TCP-only) server engine for Cloudflare Workers — PORTING.md §6.
 //!
 //! Everything lives in this file as inline modules:
-//! `consts` · `util` · `codec` · `errors` · `limits` · `pool` · `sniff` · `session` ·
-//! `fetch_head` (`http_in`, `http_out`) · `connect_head`.
+//! `consts` · `util` · `codec` · `errors` · `limits` · `queue` · `session` · `connect_head`.
 //!
 //! Design summary:
 //! * One `Session` per WebSocket, owned through `Rc` — no global or static mutable state.
-//! * Streams on ports 80/443 are *sniffed*: plaintext HTTP goes to the fetch queue (served with
-//!   `fetch()`), anything else (TLS from epoxy-tls / libcurl.js, Upgrade, CONNECT, unknown) goes to
-//!   the connect queue and is passed through raw over `connect()`. Other ports go straight to the
-//!   connect queue.
-//! * A fixed set of head tasks (spawned once per session) pull jobs from two bounded queues and
-//!   share a pool of 6 connection tokens (the Workers per-invocation connection ceiling).
-//!   Raw-TCP concurrency per session therefore equals `CONNECT_HEADS`; further raw streams wait in
-//!   the queue (and time out with 0x43 after `QUEUE_WAIT_MS`). This is inherent to the design.
+//! * Every TCP stream is passed through raw over `connect()`. The optional `PYIP` endpoint is
+//!   retried when a direct connection fails or closes before its first downstream byte.
+//! * A fixed set of head tasks (spawned once per session) pull jobs from one bounded queue.
+//!   `CONNECT_HEADS` is capped at Workers' limit of 6 simultaneous connections; further
+//!   streams wait in the queue and time out with 0x43 after `QUEUE_WAIT_MS`.
 //! * Every stream has its own FIFO with CONTINUE-based flow control. A stream is "closed" exactly
 //!   when its entry is removed from the stream table; removal happens once, so at most one CLOSE
 //!   is ever sent per stream.
@@ -27,20 +23,16 @@ pub mod consts {
     pub const STREAM_BUFFER_PACKETS: u32 = 128;
     /// Hard cap on bytes queued per stream (isolate memory is 128 MB).
     pub const MAX_STREAM_QUEUED_BYTES: usize = 4 * 1024 * 1024;
-    /// Max bytes per server→client DATA payload.
-    pub const MAX_DATA_PAYLOAD: usize = 16 * 1024;
-    /// Hard ceiling of simultaneous outbound connections. Not configurable above 6.
-    pub const CONNECTION_TOKENS: usize = 6;
-    pub const FETCH_HEADS: u32 = 4;
-    /// ≤ 3 so at least 3 tokens always remain usable by fetch heads.
-    pub const CONNECT_HEADS: u32 = 2;
-    pub const FETCH_QUEUE_DEPTH: usize = 64;
+    /// Per-session raw TCP concurrency. Workers allows at most 6 simultaneous connections.
+    pub const CONNECT_HEADS: u32 = 6;
+    pub const MAX_CONNECT_HEADS: u32 = 6;
     pub const CONNECT_QUEUE_DEPTH: usize = 32;
     pub const QUEUE_WAIT_MS: u64 = 15_000;
-    pub const CONNECT_TIMEOUT_MS: u64 = 10_000;
+    /// Same direct/proxy dial timeout used by dowss.
+    pub const DIAL_TIMEOUT_MS: u64 = 1_000;
+    /// Direct dial racing: two attempts run in parallel and the first open socket wins.
+    pub const CONCURRENT_DIALS: u32 = 2;
     pub const STREAM_IDLE_MS: u64 = 60_000;
-    pub const MAX_HEADER_BYTES: usize = 32 * 1024;
-    pub const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
     pub const SUBREQUEST_HARD: u32 = 50;
     pub const SUBREQUEST_SOFT: u32 = 47;
     pub const DRAIN_GRACE_MS: u64 = 3_000;
@@ -48,15 +40,28 @@ pub mod consts {
     pub const WS_DRAIN_CLOSE_CODE: u16 = 1013;
     /// Heuristic CPU-unit ceiling; calibrated against Error 1102 (see README). Tunable via env.
     pub const CPU_UNITS_SOFT: u64 = 16_000;
-    /// How long a port-80/443 stream may wait for its first bytes before it is treated as raw.
-    pub const SNIFF_WAIT_MS: u64 = 2_000;
     /// While raw-TCP jobs are waiting for a connect head, an active raw stream that has been
     /// silent this long is closed with 0x47 (idle) to free its head. Clients' connection pools
     /// (hyper in epoxy-tls) keep idle TLS connections open, which would otherwise block every
     /// other HTTPS host behind CONNECT_HEADS for up to STREAM_IDLE_MS.
     pub const PRESSURE_IDLE_MS: u64 = 5_000;
-    /// Bytes examined by the sniffer (enough for "OPTIONS ").
-    pub const SNIFF_BYTES: usize = 8;
+    /// Keep sent bytes until the first downstream byte so a failed connection can be retried
+    /// through PYIP. Beyond this cap the stream cannot be replayed safely and fails normally.
+    pub const PYIP_REPLAY_LIMIT: usize = 256 * 1024;
+    /// Total proxy retry attempts after the initial direct connection.
+    pub const PYIP_RETRIES: u32 = 3;
+    /// Coalesce consecutive client DATA payloads up to this size before one socket write.
+    pub const UPLINK_PACK_TARGET: usize = 20 * 1024;
+    pub const DOWNLINK_READ_CHUNK: usize = 64 * 1024;
+    pub const DOWNLINK_PACK_LIMIT: usize = 32 * 1024;
+    pub const DOWNLINK_TAIL: usize = 512;
+    pub const DOWNLINK_LOW_WATER: usize = 6 * 1024;
+    pub const DOWNLINK_QUIET_ROUNDS: u32 = 4;
+    pub const DOWNLINK_BUFFER_HIGH: u32 = 4 * 1024 * 1024;
+    pub const DOWNLINK_BUFFER_LOW: u32 = 1024 * 1024;
+    pub const DOWNLINK_BUFFER_POLL_MS: u64 = 5;
+    pub const DOWNLINK_MAX_STALL_MS: u64 = 5_000;
+    pub const DOWNLINK_YIELD_BYTES: usize = 1024 * 1024;
 
     // Packet types.
     pub const PKT_CONNECT: u8 = 0x01;
@@ -68,8 +73,6 @@ pub mod consts {
     pub const STREAM_UDP: u8 = 0x02;
 
     // Close reasons (server → client).
-    #[allow(dead_code)] // "anything else": avoided in favour of specific codes
-    pub const REASON_UNSPECIFIED: u8 = 0x01;
     pub const REASON_VOLUNTARY: u8 = 0x02;
     pub const REASON_NETWORK_ERROR: u8 = 0x03;
     pub const REASON_INVALID: u8 = 0x41;
@@ -83,25 +86,71 @@ pub mod consts {
     /// closest *reason* in the spec is 0x48 (blocked by the proxy). Change it here only.
     pub const CLOSE_NOT_ALLOWED: u8 = REASON_BLOCKED;
 
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct ProxyEndpoint {
+        pub host: String,
+        pub port: u16,
+    }
+
+    /// Parse `host`, `host:port`, `[ipv6]`, `[ipv6]:port`, or a `.tp<port>` domain suffix.
+    pub fn parse_proxy_endpoint(raw: &str) -> Option<ProxyEndpoint> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        fn valid_port(value: &str) -> Option<u16> {
+            value.parse::<u16>().ok().filter(|port| *port > 0)
+        }
+        let (host, explicit_port) = if let Some(after_open) = raw.strip_prefix('[') {
+            let end = after_open.find(']')?;
+            let host = format!("[{}]", &after_open[..end]);
+            let rest = &after_open[end + 1..];
+            let port = rest
+                .strip_prefix(':')
+                .and_then(valid_port)
+                .or_else(|| rest.is_empty().then_some(443))
+                .unwrap_or(443);
+            (host, port)
+        } else {
+            let colon_count = raw.bytes().filter(|b| *b == b':').count();
+            match raw.rsplit_once(':') {
+                Some((host, port)) if colon_count == 1 && !host.is_empty() => (
+                    host.to_string(),
+                    valid_port(port).unwrap_or(443),
+                ),
+                _ => (raw.to_string(), 443),
+            }
+        };
+        if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        let lower = raw.to_ascii_lowercase();
+        let tp_port = lower.find(".tp").and_then(|start| {
+            let digits = lower[start + 3..]
+                .bytes()
+                .take_while(u8::is_ascii_digit)
+                .count();
+            (digits > 0)
+                .then(|| valid_port(&lower[start + 3..start + 3 + digits]).unwrap_or(443))
+        });
+        Some(ProxyEndpoint {
+            host,
+            port: tp_port.unwrap_or(explicit_port),
+        })
+    }
+
     /// Runtime configuration from `[vars]` (all optional, parsed, clamped, defaulted).
     #[derive(Clone, Debug)]
     pub struct Config {
-        pub fetch_heads: u32,
         pub connect_heads: u32,
         pub buffer_packets: u32,
         pub subrequest_soft: u32,
         pub cpu_units_soft: u64,
         /// Always starts and ends with "/".
         pub path_prefix: String,
-        /// `DEBUG_STATS=1`: log one stats line per session (subrequests, CPU units, token
-        /// high-water mark). Off by default to keep logging minimal.
+        pub pyip: Option<ProxyEndpoint>,
+        /// `DEBUG_STATS=1`: log one stats line per session (subrequests and CPU units).
         pub debug_stats: bool,
-    }
-
-    impl Default for Config {
-        fn default() -> Self {
-            Config::from_vars(|_| None)
-        }
     }
 
     impl Config {
@@ -120,8 +169,9 @@ pub mod consts {
                 prefix.push('/');
             }
             Config {
-                fetch_heads: num(get("FETCH_HEADS")).unwrap_or(FETCH_HEADS).clamp(1, 4),
-                connect_heads: num(get("CONNECT_HEADS")).unwrap_or(CONNECT_HEADS).clamp(1, 3),
+                connect_heads: num(get("CONNECT_HEADS"))
+                    .unwrap_or(CONNECT_HEADS)
+                    .clamp(1, MAX_CONNECT_HEADS),
                 buffer_packets: num(get("STREAM_BUFFER_PACKETS"))
                     .unwrap_or(STREAM_BUFFER_PACKETS)
                     .clamp(2, 1024),
@@ -130,6 +180,7 @@ pub mod consts {
                     .clamp(1, SUBREQUEST_HARD - 1),
                 cpu_units_soft: num(get("CPU_UNITS_SOFT")).unwrap_or(CPU_UNITS_SOFT).max(100),
                 path_prefix: prefix,
+                pyip: get("PYIP").as_deref().and_then(parse_proxy_endpoint),
                 debug_stats: get("DEBUG_STATS")
                     .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
                     .unwrap_or(false),
@@ -241,11 +292,6 @@ pub mod codec {
         })
     }
 
-    pub fn write_header(buf: &mut [u8], kind: u8, sid: u32) {
-        buf[0] = kind;
-        buf[1..5].copy_from_slice(&sid.to_le_bytes());
-    }
-
     fn packet(kind: u8, sid: u32, payload_len: usize) -> Vec<u8> {
         let mut v = Vec::with_capacity(HEADER_LEN + payload_len);
         v.push(kind);
@@ -262,22 +308,6 @@ pub mod codec {
     pub fn close_packet(sid: u32, reason: u8) -> Vec<u8> {
         let mut v = packet(PKT_CLOSE, sid, 1);
         v.push(reason);
-        v
-    }
-
-    pub fn data_packet(sid: u32, payload: &[u8]) -> Vec<u8> {
-        let mut v = packet(PKT_DATA, sid, payload.len());
-        v.extend_from_slice(payload);
-        v
-    }
-
-    /// One HTTP/1.1 chunk (`<hex>\r\n<bytes>\r\n`) wrapped in a single DATA packet.
-    pub fn chunk_packet(sid: u32, piece: &[u8]) -> Vec<u8> {
-        let size = format!("{:x}\r\n", piece.len());
-        let mut v = packet(PKT_DATA, sid, size.len() + piece.len() + 2);
-        v.extend_from_slice(size.as_bytes());
-        v.extend_from_slice(piece);
-        v.extend_from_slice(b"\r\n");
         v
     }
 
@@ -301,7 +331,7 @@ pub mod codec {
 }
 
 // ---------------------------------------------------------------------------------------------
-/// `connect()` / `fetch()` errors arrive as strings; map them to close reasons (PORTING §7).
+/// `connect()` errors arrive as strings; map them to close reasons (PORTING §7).
 pub mod errors {
     use super::consts::*;
 
@@ -346,7 +376,6 @@ pub mod limits {
     use std::cell::Cell;
 
     /// CPU-unit weights (heuristic; the CPU clock is unreadable on Workers).
-    pub const UNITS_HTTP_HEAD: u64 = 10;
     pub const UNITS_DISPATCH: u64 = 5;
 
     /// 1 per packet, +1 per 4 KiB moved.
@@ -392,8 +421,8 @@ pub mod limits {
         pub fn can_reserve(&self) -> bool {
             !self.draining.get() && self.used.get() < self.soft
         }
-        /// Charge one subrequest (every `fetch()` and every `connect()`). Once the soft limit is
-        /// reached the session drains and later calls never reach the runtime.
+        /// Charge one connect subrequest. Once the soft limit is reached the session drains and
+        /// later calls never reach the runtime.
         pub fn reserve(&self) -> bool {
             if !self.can_reserve() {
                 return false;
@@ -421,8 +450,8 @@ pub mod limits {
 }
 
 // ---------------------------------------------------------------------------------------------
-/// Bounded MPMC job queues, the 6-token connection pool, and queued jobs (PORTING §6.8).
-pub mod pool {
+/// Bounded connect-job queue (PORTING §6.8).
+pub mod queue {
     use super::consts::*;
     use super::util::Notify;
     use async_channel::{bounded, Receiver, Sender};
@@ -434,128 +463,30 @@ pub mod pool {
         pub sid: u32,
         pub host: Rc<str>,
         pub port: u16,
-        /// Bytes already consumed from the stream that must be written upstream first.
-        pub replay: Vec<u8>,
         pub queued_at: u64,
         /// Set when the stream is closed (either side). Shared with the stream table entry.
         pub cancel: Rc<Cell<bool>>,
         /// Woken on new DATA and on cancel. Exactly one task waits on it at a time.
         pub wake: Notify,
-        /// A parked keep-alive HTTP stream resumed by new data (already answered once, so it
-        /// can no longer be demoted to raw passthrough).
-        pub resumed: bool,
     }
 
-    pub struct Pool {
-        pub fetch_tx: Sender<Job>,
-        pub fetch_rx: Receiver<Job>,
+    pub struct JobQueue {
         pub connect_tx: Sender<Job>,
         pub connect_rx: Receiver<Job>,
-        tok_tx: Sender<()>,
-        tok_rx: Receiver<()>,
-        in_use: Rc<Cell<usize>>,
-        high_water: Rc<Cell<usize>>,
     }
 
-    impl Pool {
-        pub fn new() -> Pool {
-            let (fetch_tx, fetch_rx) = bounded(FETCH_QUEUE_DEPTH);
+    impl JobQueue {
+        pub fn new() -> JobQueue {
             let (connect_tx, connect_rx) = bounded(CONNECT_QUEUE_DEPTH);
-            let (tok_tx, tok_rx) = bounded(CONNECTION_TOKENS);
-            for _ in 0..CONNECTION_TOKENS {
-                let _ = tok_tx.try_send(());
-            }
-            Pool {
-                fetch_tx,
-                fetch_rx,
+            JobQueue {
                 connect_tx,
                 connect_rx,
-                tok_tx,
-                tok_rx,
-                in_use: Rc::new(Cell::new(0)),
-                high_water: Rc::new(Cell::new(0)),
             }
-        }
-
-        /// Waits for one of the 6 connection tokens. `None` once the session is torn down.
-        pub async fn acquire(&self) -> Option<Token> {
-            self.tok_rx.recv().await.ok()?;
-            let n = self.in_use.get() + 1;
-            self.in_use.set(n);
-            if n > self.high_water.get() {
-                self.high_water.set(n);
-            }
-            debug_assert!(n <= CONNECTION_TOKENS, "connection token pool overrun");
-            Some(Token {
-                tx: self.tok_tx.clone(),
-                in_use: self.in_use.clone(),
-            })
-        }
-
-        pub fn high_water(&self) -> usize {
-            self.high_water.get()
         }
 
         /// Closing the channels makes every head's `recv()` fail, so heads exit.
         pub fn close(&self) {
-            self.fetch_tx.close();
             self.connect_tx.close();
-            self.tok_tx.close();
-        }
-    }
-
-    /// RAII connection token: returned to the pool on drop, on every exit path.
-    pub struct Token {
-        tx: Sender<()>,
-        in_use: Rc<Cell<usize>>,
-    }
-
-    impl Drop for Token {
-        fn drop(&mut self) {
-            self.in_use.set(self.in_use.get().saturating_sub(1));
-            let _ = self.tx.try_send(());
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-/// First-bytes classification for port 80/443 streams (PORTING §0.1, §6.5).
-pub mod sniff {
-    pub const METHODS: [&[u8]; 7] = [
-        b"GET ", b"POST ", b"PUT ", b"HEAD ", b"DELETE ", b"OPTIONS ", b"PATCH ",
-    ];
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Verdict {
-        /// Plaintext HTTP request → fetch queue.
-        Http,
-        /// TLS, CONNECT, or unrecognised → connect queue (raw passthrough).
-        Raw,
-        /// Could still become a method token; wait for more bytes.
-        NeedMore,
-    }
-
-    pub fn classify(b: &[u8]) -> Verdict {
-        if b.is_empty() {
-            return Verdict::NeedMore;
-        }
-        if b[0] == 0x16 {
-            return Verdict::Raw; // TLS handshake record (`16 03 ..`) — never HTTP
-        }
-        if METHODS.iter().any(|m| b.starts_with(m)) {
-            return Verdict::Http;
-        }
-        if b.starts_with(b"CONNECT ") {
-            return Verdict::Raw;
-        }
-        let could_be = METHODS
-            .iter()
-            .chain(std::iter::once(&&b"CONNECT "[..]))
-            .any(|m| b.len() < m.len() && m.starts_with(b));
-        if could_be {
-            Verdict::NeedMore
-        } else {
-            Verdict::Raw
         }
     }
 }
@@ -566,11 +497,10 @@ pub mod session {
     use super::codec;
     use super::consts::*;
     use super::limits::{self, Limits};
-    use super::pool::{Job, Pool};
-    use super::sniff::{self, Verdict};
+    use super::queue::{Job, JobQueue};
     use super::util::{now_ms, race, sleep_ms, Notify};
-    use super::{connect_head, fetch_head};
-    use ::worker::{AbortController, WebSocket, WebsocketEvent};
+    use super::connect_head;
+    use ::worker::{WebSocket, WebsocketEvent};
     use futures_util::future::Either;
     use futures_util::StreamExt;
     use std::cell::{Cell, RefCell};
@@ -579,14 +509,10 @@ pub mod session {
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum State {
-        /// Port 80/443: holding until the first bytes reveal the protocol.
-        Sniffing,
-        /// Waiting in a queue for a head (and a token).
+        /// Waiting in the connect queue.
         Queued,
         /// A head owns it.
         Active,
-        /// Keep-alive HTTP stream between requests: holds no head; new DATA re-queues it.
-        Parked,
     }
     // `New` is transient inside `on_connect`; `Closing`/`Closed` == removed from the table.
 
@@ -604,8 +530,6 @@ pub mod session {
         credit: u32,
         pub cancel: Rc<Cell<bool>>,
         pub wake: Notify,
-        pub abort: Option<AbortController>,
-        park_gen: u32,
     }
 
     pub enum Pop {
@@ -614,25 +538,13 @@ pub mod session {
         Gone,
     }
 
-    pub enum Recv {
-        Packet(Vec<u8>),
-        Gone,
-        Idle,
-    }
-
-    #[derive(Clone, Copy)]
-    pub enum Queue {
-        Fetch,
-        Connect,
-    }
-
     pub struct Session {
         pub ws: WebSocket,
         pub cfg: super::Config,
         pub dead: Cell<bool>,
         pub streams: RefCell<HashMap<u32, Stream>>,
         pub limits: Limits,
-        pub pool: Pool,
+        pub jobs: JobQueue,
         /// Wakes the main loop to end the session (drain finished or socket failed).
         pub end: Notify,
     }
@@ -648,17 +560,14 @@ pub mod session {
             cfg,
             dead: Cell::new(false),
             streams: RefCell::new(HashMap::new()),
-            pool: Pool::new(),
+            jobs: JobQueue::new(),
             end: Notify::default(),
         });
 
         // 1. The only unsolicited CONTINUE: stream 0 announces Wisp v1 and the per-stream buffer.
         sess.send(&codec::continue_packet(0, sess.cfg.buffer_packets));
 
-        // 2. Heads are spawned once per session; the pool size is the concurrency limit.
-        for _ in 0..sess.cfg.fetch_heads {
-            wasm_bindgen_futures::spawn_local(fetch_head::run(sess.clone()));
-        }
+        // 2. Head tasks are spawned once per session; their count is the concurrency limit.
         for _ in 0..sess.cfg.connect_heads {
             wasm_bindgen_futures::spawn_local(connect_head::run(sess.clone()));
         }
@@ -714,11 +623,10 @@ pub mod session {
         }
         if cfg!(debug_assertions) || sess.cfg.debug_stats {
             ::worker::console_log!(
-                "[wisp] session end ({}): subrequests={} cpu_units={} token_high_water={} drained={}",
+                "[wisp] session end ({}): subrequests={} cpu_units={} drained={}",
                 exit,
                 sess.limits.used(),
                 sess.limits.cpu(),
-                sess.pool.high_water(),
                 sess.limits.draining()
             );
         }
@@ -729,7 +637,7 @@ pub mod session {
         if sess.dead.get() {
             return;
         }
-        // Not-yet-started streams (sniffing or queued) are refused now.
+        // Not-yet-started streams are refused now.
         let pending: Vec<u32> = sess
             .streams
             .borrow()
@@ -784,16 +692,6 @@ pub mod session {
             self.is_live(sid) && self.send(pkt)
         }
 
-        /// Sends `payload` as DATA packets of at most `MAX_DATA_PAYLOAD` bytes.
-        pub fn send_data(&self, sid: u32, payload: &[u8]) -> bool {
-            for piece in payload.chunks(MAX_DATA_PAYLOAD) {
-                if !self.send_stream_packet(sid, &codec::data_packet(sid, piece)) {
-                    return false;
-                }
-            }
-            true
-        }
-
         fn remove(&self, sid: u32) -> Option<Stream> {
             let s = self.streams.borrow_mut().remove(&sid)?;
             s.cancel.set(true);
@@ -801,44 +699,22 @@ pub mod session {
             Some(s)
         }
 
-        /// Server-initiated close: at most once per stream (removal is the `close_sent` flag),
-        /// aborts any in-flight fetch; the owning head notices `cancel` and closes its socket.
+        /// Server-initiated close: at most once per stream (removal is the `close_sent` flag).
         pub fn close_stream(&self, sid: u32, reason: u8) {
-            if let Some(s) = self.remove(sid) {
-                if let Some(ac) = s.abort {
-                    ac.abort();
-                }
+            if self.remove(sid).is_some() {
                 self.send(&codec::close_packet(sid, reason));
             }
         }
 
         /// Client-initiated close: cancel immediately, never echo a CLOSE.
         fn drop_stream(&self, sid: u32) {
-            if let Some(s) = self.remove(sid) {
-                if let Some(ac) = s.abort {
-                    ac.abort();
-                }
-            }
+            self.remove(sid);
         }
 
         pub fn set_state(&self, sid: u32, state: State) {
             if let Some(s) = self.streams.borrow_mut().get_mut(&sid) {
                 s.state = state;
             }
-        }
-
-        pub fn set_abort(&self, sid: u32, ac: Option<AbortController>) -> bool {
-            match self.streams.borrow_mut().get_mut(&sid) {
-                Some(s) => {
-                    s.abort = ac;
-                    true
-                }
-                None => false,
-            }
-        }
-
-        pub fn take_abort(&self, sid: u32) -> Option<AbortController> {
-            self.streams.borrow_mut().get_mut(&sid)?.abort.take()
         }
 
         /// Takes the next client packet without acknowledging it (see `ack`).
@@ -849,6 +725,12 @@ pub mod session {
                     Some(p) => Pop::Packet(p),
                     None => Pop::Empty,
                 },
+            }
+        }
+
+        pub fn push_front(&self, sid: u32, payload: Vec<u8>) {
+            if let Some(stream) = self.streams.borrow_mut().get_mut(&sid) {
+                stream.fifo.push_front(payload);
             }
         }
 
@@ -864,15 +746,6 @@ pub mod session {
                     return None;
                 }
                 job.wake.notified().await;
-            }
-        }
-
-        /// Waits for the next client packet for up to `idle_ms`.
-        pub async fn recv_packet(&self, job: &Job, idle_ms: u64) -> Recv {
-            match race(self.next_packet(job), sleep_ms(idle_ms)).await {
-                Either::Left(Some(p)) => Recv::Packet(p),
-                Either::Left(None) => Recv::Gone,
-                Either::Right(()) => Recv::Idle,
             }
         }
 
@@ -893,14 +766,10 @@ pub mod session {
         }
 
         /// Queues a job for a head. Queue full → CLOSE 0x49.
-        pub fn enqueue(&self, job: Job, q: Queue) {
+        pub fn enqueue(&self, job: Job) {
             let sid = job.sid;
             self.set_state(sid, State::Queued);
-            let r = match q {
-                Queue::Fetch => self.pool.fetch_tx.try_send(job).is_ok(),
-                Queue::Connect => self.pool.connect_tx.try_send(job).is_ok(),
-            };
-            if !r {
+            if self.jobs.connect_tx.try_send(job).is_err() {
                 self.close_stream(sid, REASON_THROTTLED);
             }
         }
@@ -922,31 +791,17 @@ pub mod session {
             true
         }
 
-        fn job_for(&self, sid: u32, replay: Vec<u8>, resumed: bool) -> Option<Job> {
+        fn job_for(&self, sid: u32) -> Option<Job> {
             let map = self.streams.borrow();
             let s = map.get(&sid)?;
             Some(Job {
                 sid,
                 host: s.host.clone(),
                 port: s.port,
-                replay,
                 queued_at: now_ms(),
                 cancel: s.cancel.clone(),
                 wake: s.wake.clone(),
-                resumed,
             })
-        }
-
-        pub fn requeue(&self, job: Job, replay: Vec<u8>, q: Queue) {
-            if job.cancel.get() {
-                return;
-            }
-            let job = Job {
-                replay,
-                queued_at: now_ms(),
-                ..job
-            };
-            self.enqueue(job, q);
         }
 
         fn on_message(self: &Rc<Self>, bytes: &[u8]) {
@@ -1008,9 +863,8 @@ pub mod session {
                 return;
             }
 
-            let sniffing = c.port == 80 || c.port == 443;
             let stream = Stream {
-                state: if sniffing { State::Sniffing } else { State::Queued },
+                state: State::Queued,
                 host: Rc::from(host.as_str()),
                 port: c.port,
                 fifo: VecDeque::new(),
@@ -1019,29 +873,16 @@ pub mod session {
                 credit: self.cfg.buffer_packets,
                 cancel: Rc::new(Cell::new(false)),
                 wake: Notify::default(),
-                abort: None,
-                park_gen: 0,
             };
-            let cancel = stream.cancel.clone();
             self.streams.borrow_mut().insert(sid, stream);
-
-            if sniffing {
-                // Hold until the first DATA bytes arrive; nothing is spent before then.
-                let sess = self.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    sleep_ms(SNIFF_WAIT_MS).await;
-                    if !cancel.get() && !sess.dead.get() {
-                        sess.try_sniff(sid, true);
-                    }
-                });
-            } else if let Some(job) = self.job_for(sid, Vec::new(), false) {
-                self.enqueue(job, Queue::Connect);
+            if let Some(job) = self.job_for(sid) {
+                self.enqueue(job);
             }
         }
 
         fn on_data(self: &Rc<Self>, sid: u32, payload: &[u8]) {
             let buf = self.cfg.buffer_packets;
-            let (overrun, state, cont) = {
+            let (overrun, cont) = {
                 let mut map = self.streams.borrow_mut();
                 let Some(s) = map.get_mut(&sid) else {
                     return; // unknown or closed stream: ignore silently
@@ -1050,14 +891,14 @@ pub mod session {
                 if payload.is_empty() {
                     // Consumes window but carries nothing: acknowledge at once.
                     let c = continue_due(buf, s.queued_packets, &mut s.credit);
-                    (false, State::Active, c)
+                    (false, c)
                 } else {
                     s.queued_packets += 1;
                     s.queued_bytes += payload.len();
                     s.fifo.push_back(payload.to_vec());
                     s.wake.notify();
                     let over = s.queued_packets > buf || s.queued_bytes > MAX_STREAM_QUEUED_BYTES;
-                    (over, s.state, None)
+                    (over, None)
                 }
             };
             if let Some(v) = cont {
@@ -1065,72 +906,6 @@ pub mod session {
             }
             if overrun {
                 self.close_stream(sid, REASON_THROTTLED);
-            } else if state == State::Sniffing {
-                self.try_sniff(sid, false);
-            } else if state == State::Parked {
-                if let Some(job) = self.job_for(sid, Vec::new(), true) {
-                    self.enqueue(job, Queue::Fetch);
-                }
-            }
-        }
-
-        /// True when the stream has client bytes waiting in its FIFO.
-        pub fn has_pending(&self, sid: u32) -> bool {
-            self.streams.borrow().get(&sid).is_some_and(|s| !s.fifo.is_empty())
-        }
-
-        /// Releases the head of an idle keep-alive HTTP stream. The stream stays open; new DATA
-        /// re-queues it, and it is closed with 0x47 after STREAM_IDLE_MS without a request.
-        pub fn park(self: &Rc<Self>, sid: u32) {
-            let gen = {
-                let mut map = self.streams.borrow_mut();
-                let Some(s) = map.get_mut(&sid) else { return };
-                s.state = State::Parked;
-                s.park_gen = s.park_gen.wrapping_add(1);
-                s.park_gen
-            };
-            let sess = self.clone();
-            wasm_bindgen_futures::spawn_local(async move {
-                sleep_ms(STREAM_IDLE_MS).await;
-                let still = sess
-                    .streams
-                    .borrow()
-                    .get(&sid)
-                    .is_some_and(|s| s.state == State::Parked && s.park_gen == gen);
-                if still && !sess.dead.get() {
-                    sess.close_stream(sid, REASON_DATA_TIMEOUT);
-                }
-            });
-        }
-
-        fn try_sniff(&self, sid: u32, timed_out: bool) {
-            let verdict = {
-                let map = self.streams.borrow();
-                let Some(s) = map.get(&sid) else { return };
-                if s.state != State::Sniffing {
-                    return;
-                }
-                let mut head = Vec::with_capacity(SNIFF_BYTES);
-                for p in &s.fifo {
-                    let take = (SNIFF_BYTES - head.len()).min(p.len());
-                    head.extend_from_slice(&p[..take]);
-                    if head.len() >= SNIFF_BYTES {
-                        break;
-                    }
-                }
-                match sniff::classify(&head) {
-                    Verdict::NeedMore if timed_out => Verdict::Raw,
-                    v => v,
-                }
-            };
-            let q = match verdict {
-                Verdict::NeedMore => return,
-                Verdict::Http => Queue::Fetch,
-                Verdict::Raw => Queue::Connect,
-            };
-            // Buffered bytes stay in the FIFO and are drained first by whichever head runs it.
-            if let Some(job) = self.job_for(sid, Vec::new(), false) {
-                self.enqueue(job, q);
             }
         }
 
@@ -1141,11 +916,8 @@ pub mod session {
             for s in streams {
                 s.cancel.set(true);
                 s.wake.notify();
-                if let Some(ac) = s.abort {
-                    ac.abort();
-                }
             }
-            self.pool.close();
+            self.jobs.close();
             self.limits.drain_wake.notify();
             self.end.notify();
         }
@@ -1306,730 +1078,16 @@ pub mod session {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-/// Fetch head: plaintext HTTP/1.x over `fetch()` (PORTING §6.9).
-pub mod fetch_head {
-    use super::codec;
-    use super::consts::*;
-    use super::errors;
-    use super::limits::UNITS_HTTP_HEAD;
-    use super::pool::Job;
-    use super::session::{Queue, Recv, Session, State};
-    use super::util::{race, sleep_ms, yield_now};
-    use ::worker::{AbortController, Fetch, Headers, Method, Request, RequestInit, RequestRedirect};
-    use futures_util::future::Either;
-    use futures_util::StreamExt;
-    use std::rc::Rc;
-
-    pub async fn run(sess: Rc<Session>) {
-        while let Ok(job) = sess.pool.fetch_rx.recv().await {
-            if sess.dead.get() {
-                break;
-            }
-            if !sess.admit(&job) {
-                continue;
-            }
-            sess.set_state(job.sid, State::Active);
-            match serve(&sess, &job).await {
-                // Demote: replay every buffered byte as raw passthrough.
-                Outcome::Demote(replay) => sess.requeue(job, replay, Queue::Connect),
-                Outcome::Park => sess.park(job.sid),
-                Outcome::Done => {}
-            }
-        }
-    }
-
-    /// Hop-by-hop request headers, plus those the runtime sets itself.
-    const DROP_REQ: [&str; 11] = [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "proxy-authorization",
-        "proxy-authenticate",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "host",
-        "content-length",
-    ];
-
-    /// Response headers that must not be forwarded (framing is rebuilt; the body is decoded).
-    const DROP_RESP: [&str; 10] = [
-        "connection",
-        "keep-alive",
-        "proxy-connection",
-        "proxy-authenticate",
-        "proxy-authorization",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "content-encoding",
-    ];
-
-    pub mod http_in {
-        use super::super::consts::*;
-
-        pub struct Parsed {
-            pub method: String,
-            pub target: String,
-            /// 0 for HTTP/1.0, 1 for HTTP/1.1.
-            pub version: u8,
-            pub headers: Vec<(String, String)>,
-            pub head_len: usize,
-        }
-
-        pub enum Head {
-            Complete(Parsed),
-            Partial,
-            TooLarge,
-            Bad,
-        }
-
-        pub fn parse_head(buf: &[u8]) -> Head {
-            let mut hdrs = [httparse::EMPTY_HEADER; 128];
-            let mut req = httparse::Request::new(&mut hdrs);
-            match req.parse(buf) {
-                Ok(httparse::Status::Complete(n)) => {
-                    if n > MAX_HEADER_BYTES {
-                        return Head::TooLarge;
-                    }
-                    let headers = req
-                        .headers
-                        .iter()
-                        .map(|h| {
-                            (h.name.to_ascii_lowercase(), String::from_utf8_lossy(h.value).into_owned())
-                        })
-                        .collect();
-                    Head::Complete(Parsed {
-                        method: req.method.unwrap_or("").to_string(),
-                        target: req.path.unwrap_or("").to_string(),
-                        version: req.version.unwrap_or(1),
-                        headers,
-                        head_len: n,
-                    })
-                }
-                Ok(httparse::Status::Partial) => {
-                    if buf.len() > MAX_HEADER_BYTES {
-                        Head::TooLarge
-                    } else {
-                        Head::Partial
-                    }
-                }
-                Err(httparse::Error::TooManyHeaders) => Head::TooLarge,
-                Err(_) => Head::Bad,
-            }
-        }
-
-        #[derive(Debug, PartialEq, Eq)]
-        pub enum Framing {
-            None,
-            Length(usize),
-            Chunked,
-        }
-
-        pub enum Plan {
-            /// Serve through `fetch()`.
-            Fetch { framing: Framing, close: bool, expect_continue: bool },
-            /// Upgrade / CONNECT / unsupported framing → raw passthrough (if nothing sent yet).
-            Unsupported,
-            /// Malformed framing headers.
-            Bad,
-            /// Declared body larger than `MAX_REQUEST_BODY_BYTES`.
-            TooLarge,
-        }
-
-        pub fn has_token(value: &str, token: &str) -> bool {
-            value.split(',').any(|t| t.trim().eq_ignore_ascii_case(token))
-        }
-
-        pub fn header<'a>(p: &'a Parsed, name: &str) -> impl Iterator<Item = &'a str> + 'a {
-            let name = name.to_string();
-            p.headers.iter().filter(move |(k, _)| *k == name).map(|(_, v)| v.as_str())
-        }
-
-        pub fn plan(p: &Parsed) -> Plan {
-            const SUPPORTED: [&str; 7] = ["GET", "POST", "PUT", "HEAD", "DELETE", "OPTIONS", "PATCH"];
-            if !SUPPORTED.contains(&p.method.as_str()) {
-                return Plan::Unsupported; // incl. CONNECT
-            }
-            let connection: Vec<&str> = header(p, "connection").collect();
-            if header(p, "upgrade").next().is_some() || connection.iter().any(|v| has_token(v, "upgrade")) {
-                return Plan::Unsupported;
-            }
-            let close = p.version == 0 || connection.iter().any(|v| has_token(v, "close"));
-            let te: Vec<&str> = header(p, "transfer-encoding").collect();
-            let cl: Vec<&str> = header(p, "content-length").collect();
-            let framing = if !te.is_empty() {
-                if !cl.is_empty() {
-                    return Plan::Unsupported; // ambiguous framing: never guess
-                }
-                let codings: Vec<String> = te
-                    .iter()
-                    .flat_map(|v| v.split(','))
-                    .map(|t| t.trim().to_ascii_lowercase())
-                    .filter(|t| !t.is_empty())
-                    .collect();
-                if codings != ["chunked"] {
-                    return Plan::Unsupported;
-                }
-                Framing::Chunked
-            } else if !cl.is_empty() {
-                let mut n: Option<u64> = None;
-                for v in cl.iter().flat_map(|v| v.split(',')) {
-                    let v = v.trim();
-                    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
-                        return Plan::Bad;
-                    }
-                    let x: u64 = match v.parse() {
-                        Ok(x) => x,
-                        Err(_) => return Plan::TooLarge,
-                    };
-                    if n.is_some_and(|n| n != x) {
-                        return Plan::Bad;
-                    }
-                    n = Some(x);
-                }
-                let n = n.unwrap_or(0);
-                if n > MAX_REQUEST_BODY_BYTES as u64 {
-                    return Plan::TooLarge;
-                }
-                if n == 0 {
-                    Framing::None
-                } else {
-                    Framing::Length(n as usize)
-                }
-            } else {
-                Framing::None
-            };
-            if (p.method == "GET" || p.method == "HEAD") && framing != Framing::None {
-                return Plan::Unsupported; // fetch() rejects bodies on GET/HEAD
-            }
-            let expect_continue = header(p, "expect").any(|v| v.trim().eq_ignore_ascii_case("100-continue"));
-            Plan::Fetch { framing, close, expect_continue }
-        }
-
-        /// Path + query for the fetch URL. `None` if the target is unusable.
-        pub fn request_path(target: &str) -> Option<String> {
-            if target.starts_with('/') {
-                return Some(target.to_string());
-            }
-            if target == "*" {
-                return Some("/".to_string());
-            }
-            let lower = target.to_ascii_lowercase();
-            if lower.starts_with("http://") || lower.starts_with("https://") {
-                let rest = &target[target.find("://")? + 3..];
-                return Some(match rest.find('/') {
-                    Some(i) => rest[i..].to_string(),
-                    None => "/".to_string(),
-                });
-            }
-            None
-        }
-
-        /// `scheme://host[:port]` + path, built from the CONNECT destination (never `Host`).
-        pub fn build_url(host: &str, port: u16, path: &str) -> String {
-            let scheme = if port == 443 { "https" } else { "http" };
-            let default = if port == 443 { 443 } else { 80 };
-            let h = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
-            if port == default {
-                format!("{scheme}://{h}{path}")
-            } else {
-                format!("{scheme}://{h}:{port}{path}")
-            }
-        }
-
-        #[derive(Debug, PartialEq, Eq)]
-        pub enum ChunkErr {
-            Bad,
-            TooLarge,
-        }
-
-        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-        enum CState {
-            Size,
-            Data(usize),
-            DataEnd,
-            Trailers,
-            Done,
-        }
-
-        /// Resumable `Transfer-Encoding: chunked` decoder (fed the same growing buffer).
-        pub struct Chunked {
-            pos: usize,
-            state: CState,
-            pub out: Vec<u8>,
-        }
-
-        impl Default for Chunked {
-            fn default() -> Self {
-                Chunked { pos: 0, state: CState::Size, out: Vec::new() }
-            }
-        }
-
-        fn find_crlf(b: &[u8]) -> Option<usize> {
-            b.windows(2).position(|w| w == b"\r\n")
-        }
-
-        impl Chunked {
-            /// Returns `Ok(Some(consumed))` when the body (incl. trailers) is complete.
-            pub fn feed(&mut self, buf: &[u8], max: usize) -> Result<Option<usize>, ChunkErr> {
-                loop {
-                    let rest = &buf[self.pos..];
-                    match self.state {
-                        CState::Done => return Ok(Some(self.pos)),
-                        CState::Size => {
-                            let Some(i) = find_crlf(rest) else {
-                                return if rest.len() > 1024 { Err(ChunkErr::Bad) } else { Ok(None) };
-                            };
-                            let line = std::str::from_utf8(&rest[..i]).map_err(|_| ChunkErr::Bad)?;
-                            let size_str = line.split(';').next().unwrap_or("").trim();
-                            if size_str.is_empty() || size_str.len() > 8 {
-                                return Err(ChunkErr::Bad);
-                            }
-                            let size = usize::from_str_radix(size_str, 16).map_err(|_| ChunkErr::Bad)?;
-                            self.pos += i + 2;
-                            if size == 0 {
-                                self.state = CState::Trailers;
-                            } else {
-                                if self.out.len() + size > max {
-                                    return Err(ChunkErr::TooLarge);
-                                }
-                                self.state = CState::Data(size);
-                            }
-                        }
-                        CState::Data(left) => {
-                            if rest.is_empty() {
-                                return Ok(None);
-                            }
-                            let take = left.min(rest.len());
-                            self.out.extend_from_slice(&rest[..take]);
-                            self.pos += take;
-                            self.state = if take == left { CState::DataEnd } else { CState::Data(left - take) };
-                        }
-                        CState::DataEnd => {
-                            if rest.len() < 2 {
-                                return Ok(None);
-                            }
-                            if &rest[..2] != b"\r\n" {
-                                return Err(ChunkErr::Bad);
-                            }
-                            self.pos += 2;
-                            self.state = CState::Size;
-                        }
-                        CState::Trailers => {
-                            if rest.len() >= 2 && &rest[..2] == b"\r\n" {
-                                self.pos += 2;
-                                self.state = CState::Done;
-                                continue;
-                            }
-                            match find_crlf(rest) {
-                                Some(i) => self.pos += i + 2, // skip one trailer line
-                                None => {
-                                    return if rest.len() > MAX_HEADER_BYTES { Err(ChunkErr::Bad) } else { Ok(None) }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    pub mod http_out {
-        use super::DROP_RESP;
-        use ::worker::Headers;
-
-        pub fn reason(code: u16) -> &'static str {
-            match code {
-                100 => "Continue",
-                101 => "Switching Protocols",
-                200 => "OK",
-                201 => "Created",
-                202 => "Accepted",
-                203 => "Non-Authoritative Information",
-                204 => "No Content",
-                205 => "Reset Content",
-                206 => "Partial Content",
-                207 => "Multi-Status",
-                300 => "Multiple Choices",
-                301 => "Moved Permanently",
-                302 => "Found",
-                303 => "See Other",
-                304 => "Not Modified",
-                307 => "Temporary Redirect",
-                308 => "Permanent Redirect",
-                400 => "Bad Request",
-                401 => "Unauthorized",
-                402 => "Payment Required",
-                403 => "Forbidden",
-                404 => "Not Found",
-                405 => "Method Not Allowed",
-                406 => "Not Acceptable",
-                407 => "Proxy Authentication Required",
-                408 => "Request Timeout",
-                409 => "Conflict",
-                410 => "Gone",
-                411 => "Length Required",
-                412 => "Precondition Failed",
-                413 => "Content Too Large",
-                414 => "URI Too Long",
-                415 => "Unsupported Media Type",
-                416 => "Range Not Satisfiable",
-                417 => "Expectation Failed",
-                418 => "I'm a teapot",
-                421 => "Misdirected Request",
-                422 => "Unprocessable Content",
-                425 => "Too Early",
-                426 => "Upgrade Required",
-                428 => "Precondition Required",
-                429 => "Too Many Requests",
-                431 => "Request Header Fields Too Large",
-                451 => "Unavailable For Legal Reasons",
-                500 => "Internal Server Error",
-                501 => "Not Implemented",
-                502 => "Bad Gateway",
-                503 => "Service Unavailable",
-                504 => "Gateway Timeout",
-                505 => "HTTP Version Not Supported",
-                _ => "Unknown",
-            }
-        }
-
-        fn clean(v: &str) -> String {
-            v.chars().map(|c| if c == '\r' || c == '\n' || c == '\0' { ' ' } else { c }).collect()
-        }
-
-        /// Status line + headers. Framing headers are rebuilt; each Set-Cookie stays separate.
-        pub fn encode_head(status: u16, headers: &Headers, keep_length: bool, chunked: bool, close: bool) -> Vec<u8> {
-            let mut out = format!("HTTP/1.1 {} {}\r\n", status, reason(status));
-            for (k, v) in headers.entries() {
-                let k = k.to_ascii_lowercase();
-                if k == "set-cookie" || DROP_RESP.contains(&k.as_str()) || (k == "content-length" && !keep_length) {
-                    continue;
-                }
-                out.push_str(&k);
-                out.push_str(": ");
-                out.push_str(&clean(&v));
-                out.push_str("\r\n");
-            }
-            for c in headers.get_all("set-cookie").unwrap_or_default() {
-                out.push_str("set-cookie: ");
-                out.push_str(&clean(&c));
-                out.push_str("\r\n");
-            }
-            if chunked {
-                out.push_str("transfer-encoding: chunked\r\n");
-            }
-            if close {
-                out.push_str("connection: close\r\n");
-            }
-            out.push_str("\r\n");
-            out.into_bytes()
-        }
-
-        /// A locally generated, body-less response (100/413/431/400/501).
-        pub fn simple(status: u16, close: bool) -> Vec<u8> {
-            let mut s = format!("HTTP/1.1 {} {}\r\ncontent-length: 0\r\n", status, reason(status));
-            if close {
-                s.push_str("connection: close\r\n");
-            }
-            s.push_str("\r\n");
-            s.into_bytes()
-        }
-    }
-
-    async fn cancelled(job: &Job) {
-        while !job.cancel.get() {
-            job.wake.notified().await;
-        }
-    }
-
-    enum Outcome {
-        Done,
-        Demote(Vec<u8>),
-        Park,
-    }
-
-    /// Serves sequential HTTP/1.x requests on one stream: `Demote` hands the stream to raw
-    /// passthrough (only before anything was sent downstream); `Park` releases the head while a
-    /// keep-alive stream is idle.
-    async fn serve(sess: &Rc<Session>, job: &Job) -> Outcome {
-        use http_in::{Framing, Head, Plan};
-        let sid = job.sid;
-        let mut buf: Vec<u8> = job.replay.clone();
-        let mut responded = job.resumed;
-
-        loop {
-            // ---- request head --------------------------------------------------------------
-            let parsed = loop {
-                if !buf.is_empty() {
-                    match http_in::parse_head(&buf) {
-                        Head::Complete(p) => break p,
-                        Head::Partial => {}
-                        Head::TooLarge => {
-                            sess.send_data(sid, &http_out::simple(431, true));
-                            sess.close_stream(sid, REASON_VOLUNTARY);
-                            return Outcome::Done;
-                        }
-                        Head::Bad => {
-                            if !responded {
-                                return Outcome::Demote(buf);
-                            }
-                            sess.send_data(sid, &http_out::simple(400, true));
-                            sess.close_stream(sid, REASON_VOLUNTARY);
-                            return Outcome::Done;
-                        }
-                    }
-                }
-                match sess.recv_packet(job, STREAM_IDLE_MS).await {
-                    Recv::Packet(p) => {
-                        buf.extend_from_slice(&p);
-                        sess.ack(sid, p.len()); // consumed into the HTTP request
-                    }
-                    Recv::Gone => return Outcome::Done,
-                    Recv::Idle => {
-                        sess.close_stream(sid, REASON_DATA_TIMEOUT);
-                        return Outcome::Done;
-                    }
-                }
-            };
-            sess.limits.charge(UNITS_HTTP_HEAD);
-
-            let (framing, close, expect_continue) = match http_in::plan(&parsed) {
-                Plan::Fetch { framing, close, expect_continue } => (framing, close, expect_continue),
-                Plan::Unsupported if !responded => return Outcome::Demote(buf),
-                Plan::Unsupported => {
-                    sess.send_data(sid, &http_out::simple(501, true));
-                    sess.close_stream(sid, REASON_VOLUNTARY);
-                    return Outcome::Done;
-                }
-                Plan::Bad if !responded => return Outcome::Demote(buf),
-                Plan::Bad => {
-                    sess.send_data(sid, &http_out::simple(400, true));
-                    sess.close_stream(sid, REASON_VOLUNTARY);
-                    return Outcome::Done;
-                }
-                Plan::TooLarge => {
-                    sess.send_data(sid, &http_out::simple(413, true));
-                    sess.close_stream(sid, REASON_VOLUNTARY);
-                    return Outcome::Done;
-                }
-            };
-            let Some(path) = http_in::request_path(&parsed.target) else {
-                if !responded {
-                    return Outcome::Demote(buf);
-                }
-                sess.send_data(sid, &http_out::simple(400, true));
-                sess.close_stream(sid, REASON_VOLUNTARY);
-                return Outcome::Done;
-            };
-
-            // ---- request body --------------------------------------------------------------
-            let head_len = parsed.head_len;
-            let body_complete = match framing {
-                Framing::None => true,
-                Framing::Length(n) => buf.len() >= head_len + n,
-                Framing::Chunked => false,
-            };
-            if expect_continue && !body_complete {
-                sess.send_data(sid, b"HTTP/1.1 100 Continue\r\n\r\n");
-                responded = true;
-            }
-            let mut chunked = http_in::Chunked::default();
-            let body: Vec<u8> = loop {
-                let done = match framing {
-                    Framing::None => Some(Vec::new()),
-                    Framing::Length(n) => (buf.len() >= head_len + n).then(|| buf[head_len..head_len + n].to_vec()),
-                    Framing::Chunked => match chunked.feed(&buf[head_len..], MAX_REQUEST_BODY_BYTES) {
-                        Ok(Some(_)) => Some(std::mem::take(&mut chunked.out)),
-                        Ok(None) => None,
-                        Err(http_in::ChunkErr::TooLarge) => {
-                            sess.send_data(sid, &http_out::simple(413, true));
-                            sess.close_stream(sid, REASON_VOLUNTARY);
-                            return Outcome::Done;
-                        }
-                        Err(http_in::ChunkErr::Bad) => {
-                            sess.send_data(sid, &http_out::simple(400, true));
-                            sess.close_stream(sid, REASON_VOLUNTARY);
-                            return Outcome::Done;
-                        }
-                    },
-                };
-                if let Some(b) = done {
-                    break b;
-                }
-                match sess.recv_packet(job, STREAM_IDLE_MS).await {
-                    Recv::Packet(p) => {
-                        buf.extend_from_slice(&p);
-                        sess.ack(sid, p.len());
-                    }
-                    Recv::Gone => return Outcome::Done,
-                    Recv::Idle => {
-                        sess.close_stream(sid, REASON_DATA_TIMEOUT);
-                        return Outcome::Done;
-                    }
-                }
-            };
-            let consumed = match framing {
-                Framing::None => head_len,
-                Framing::Length(n) => head_len + n,
-                Framing::Chunked => head_len + chunked.feed(&buf[head_len..], usize::MAX).ok().flatten().unwrap_or(0),
-            };
-            buf.drain(..consumed.min(buf.len()));
-
-            // ---- build the fetch -----------------------------------------------------------
-            let url = http_in::build_url(&job.host, job.port, &path);
-            let headers = Headers::new();
-            let named_by_connection: Vec<String> = http_in::header(&parsed, "connection")
-                .flat_map(|v| v.split(','))
-                .map(|t| t.trim().to_ascii_lowercase())
-                .collect();
-            for (k, v) in &parsed.headers {
-                if DROP_REQ.contains(&k.as_str())
-                    || k.starts_with("proxy-")
-                    || k == "expect"
-                    || named_by_connection.iter().any(|c| c == k)
-                {
-                    continue;
-                }
-                let _ = headers.append(k, v);
-            }
-            let is_head = parsed.method == "HEAD";
-            let mut init = RequestInit::new();
-            init.with_method(Method::from(parsed.method.clone()))
-                .with_headers(headers)
-                .with_redirect(RequestRedirect::Manual); // client sees 3xx; no extra subrequests
-            if !body.is_empty() {
-                let arr = ::worker::js_sys::Uint8Array::from(body.as_slice());
-                init.with_body(Some(arr.into()));
-            }
-            let req = match Request::new_with_init(&url, &init) {
-                Ok(r) => r,
-                Err(_) => {
-                    if !responded {
-                        return Outcome::Demote(std::mem::take(&mut buf)); // unusable as fetch: raw instead
-                    }
-                    sess.close_stream(sid, REASON_INVALID);
-                    return Outcome::Done;
-                }
-            };
-            drop(body);
-
-            // ---- token + subrequest ---------------------------------------------------------
-            let token = match race(sess.pool.acquire(), cancelled(job)).await {
-                Either::Left(Some(t)) => t,
-                _ => return Outcome::Done,
-            };
-            if !sess.limits.reserve() {
-                sess.close_stream(sid, REASON_THROTTLED);
-                return Outcome::Done;
-            }
-            let ac = AbortController::default();
-            let signal = ac.signal();
-            if !sess.set_abort(sid, Some(ac)) {
-                return Outcome::Done;
-            }
-            let fetch = Fetch::Request(req);
-            let res = race(fetch.send_with_signal(&signal), race(cancelled(job), sleep_ms(STREAM_IDLE_MS))).await;
-            let mut resp = match res {
-                Either::Left(Ok(r)) => r,
-                Either::Left(Err(e)) => {
-                    drop(token);
-                    let msg = e.to_string();
-                    if errors::is_subrequest_limit(&msg) {
-                        sess.limits.start_drain("subrequest budget exhausted");
-                    }
-                    sess.close_stream(sid, errors::map(&msg));
-                    return Outcome::Done;
-                }
-                Either::Right(Either::Left(())) => return Outcome::Done, // client closed; fetch aborted
-                Either::Right(Either::Right(())) => {
-                    sess.close_stream(sid, REASON_DATA_TIMEOUT);
-                    return Outcome::Done;
-                }
-            };
-            // Response headers arrived: the platform stops counting this connection here.
-            drop(token);
-
-            // ---- response out --------------------------------------------------------------
-            let status = resp.status_code();
-            let no_body = is_head || (100..200).contains(&status) || status == 204 || status == 304;
-            let close_after = close || parsed.version == 0;
-            let chunked_out = !no_body && parsed.version == 1;
-            sess.limits.charge(UNITS_HTTP_HEAD);
-            let head = http_out::encode_head(status, resp.headers(), is_head, chunked_out, close_after);
-            if !sess.send_data(sid, &head) {
-                return Outcome::Done;
-            }
-            responded = true;
-
-            if !no_body {
-                if let Ok(mut body) = resp.stream() {
-                    loop {
-                        let next = race(body.next(), race(cancelled(job), sleep_ms(STREAM_IDLE_MS))).await;
-                        match next {
-                            Either::Left(Some(Ok(bytes))) => {
-                                let step = if chunked_out { MAX_DATA_PAYLOAD - 16 } else { MAX_DATA_PAYLOAD };
-                                for piece in bytes.chunks(step) {
-                                    let pkt = if chunked_out {
-                                        codec::chunk_packet(sid, piece)
-                                    } else {
-                                        codec::data_packet(sid, piece)
-                                    };
-                                    if !sess.send_stream_packet(sid, &pkt) {
-                                        return Outcome::Done;
-                                    }
-                                    yield_now().await;
-                                }
-                            }
-                            Either::Left(Some(Err(_))) => {
-                                // A truncated chunked body can't be repaired.
-                                sess.close_stream(sid, REASON_NETWORK_ERROR);
-                                return Outcome::Done;
-                            }
-                            Either::Left(None) => break,
-                            Either::Right(Either::Left(())) => return Outcome::Done,
-                            Either::Right(Either::Right(())) => {
-                                sess.close_stream(sid, REASON_DATA_TIMEOUT);
-                                return Outcome::Done;
-                            }
-                        }
-                    }
-                }
-                if chunked_out && !sess.send_data(sid, b"0\r\n\r\n") {
-                    return Outcome::Done;
-                }
-            }
-            drop(sess.take_abort(sid)); // completed: forget the controller without aborting
-
-            if close_after {
-                sess.close_stream(sid, REASON_VOLUNTARY);
-                return Outcome::Done;
-            }
-            // Keep-alive: the next request on this stream is served strictly sequentially. With
-            // nothing buffered, release the head instead of holding it while the client idles.
-            if buf.is_empty() && !sess.has_pending(sid) {
-                return Outcome::Park;
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------------------------
-/// Connect head: raw TCP passthrough over `connect()` (PORTING §6.10).
 pub mod connect_head {
     use super::codec;
     use super::consts::*;
     use super::errors;
-    use super::pool::{Job, Token};
+    use super::queue::Job;
     use super::session::{Session, State};
     use super::util::{now_ms, race, sleep_ms, yield_now};
     use ::worker::{SecureTransport, Socket};
-    use futures_util::future::Either;
-    use std::cell::Cell;
+    use futures_util::future::{select, Either};
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -2040,33 +1098,19 @@ pub mod connect_head {
     }
 
     pub async fn run(sess: Rc<Session>) {
-        while let Ok(job) = sess.pool.connect_rx.recv().await {
+        while let Ok(job) = sess.jobs.connect_rx.recv().await {
             if sess.dead.get() {
                 break;
             }
             if !sess.admit(&job) {
                 continue;
             }
-            // The token wait counts toward the queue wait.
-            let left = QUEUE_WAIT_MS.saturating_sub(now_ms().saturating_sub(job.queued_at));
-            let token = match race(sess.pool.acquire(), race(cancelled(&job), sleep_ms(left))).await {
-                Either::Left(Some(t)) => t,
-                Either::Left(None) => break, // pool closed: session gone
-                Either::Right(Either::Left(())) => continue,
-                Either::Right(Either::Right(())) => {
-                    sess.close_stream(job.sid, REASON_TIMEOUT);
-                    continue;
-                }
-            };
-            if !sess.limits.reserve() {
-                sess.close_stream(job.sid, REASON_THROTTLED);
-                continue;
-            }
             sess.set_state(job.sid, State::Active);
-            run_job(&sess, &job, token).await;
+            run_job(&sess, &job).await;
         }
     }
 
+    #[derive(Clone, Copy)]
     enum End {
         Eof,
         Error,
@@ -2074,80 +1118,406 @@ pub mod connect_head {
         Cancelled,
     }
 
+    struct Attempt {
+        end: End,
+        replay: Vec<u8>,
+        confirmed: bool,
+        replayable: bool,
+        error: Option<String>,
+    }
+
     async fn close_socket(sock: &mut Socket) {
         let _ = race(sock.close(), sleep_ms(1_000)).await;
     }
 
-    /// `_token` is held for the socket's whole lifetime and released on every return path.
-    async fn run_job(sess: &Session, job: &Job, _token: Token) {
+    pub(super) fn connect_host(host: &str) -> String {
+        if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        }
+    }
+
+    async fn next_uplink_batch(sess: &Session, job: &Job) -> Option<(Vec<u8>, Vec<usize>)> {
+        let first = sess.next_packet(job).await?;
+        let mut sizes = vec![first.len()];
+        let mut data = first;
+        // Give already-delivered WebSocket messages one event-loop turn to join this write.
+        yield_now().await;
+        while data.len() < UPLINK_PACK_TARGET && job.cancel.get() == false {
+            match sess.pop(job.sid) {
+                super::session::Pop::Packet(packet) => {
+                    if data.len() + packet.len() > UPLINK_PACK_TARGET {
+                        // Put it back at the front to preserve stream order.
+                        sess.push_front(job.sid, packet);
+                        break;
+                    }
+                    sizes.push(packet.len());
+                    data.extend_from_slice(&packet);
+                }
+                super::session::Pop::Empty | super::session::Pop::Gone => break,
+            }
+        }
+        Some((data, sizes))
+    }
+
+    fn remember_replay(
+        pending: &RefCell<Vec<u8>>,
+        replayable: &Cell<bool>,
+        bytes: &[u8],
+    ) {
+        if bytes.is_empty() || !replayable.get() {
+            return;
+        }
+        let mut pending = pending.borrow_mut();
+        if pending.len() + bytes.len() <= PYIP_REPLAY_LIMIT {
+            pending.extend_from_slice(bytes);
+        } else {
+            replayable.set(false);
+            pending.clear();
+        }
+    }
+
+    async fn wait_downlink_room(sess: &Session, job: &Job) -> bool {
+        let mut buffered = sess.ws.as_ref().buffered_amount();
+        if buffered <= DOWNLINK_BUFFER_HIGH {
+            return true;
+        }
+        let deadline = now_ms() + DOWNLINK_MAX_STALL_MS;
+        while buffered > DOWNLINK_BUFFER_LOW {
+            if job.cancel.get() || sess.dead.get() {
+                return false;
+            }
+            if now_ms() >= deadline {
+                break;
+            }
+            sleep_ms(DOWNLINK_BUFFER_POLL_MS).await;
+            buffered = sess.ws.as_ref().buffered_amount();
+        }
+        true
+    }
+
+    fn send_downlink(sess: &Session, sid: u32, payload: &[u8]) -> bool {
+        let mut packet = Vec::with_capacity(codec::HEADER_LEN + payload.len());
+        packet.extend_from_slice(&[PKT_DATA, 0, 0, 0, 0]);
+        packet[1..5].copy_from_slice(&sid.to_le_bytes());
+        packet.extend_from_slice(payload);
+        sess.send_stream_packet(sid, &packet)
+    }
+
+    fn flush_downlink_gate(sess: &Session, sid: u32, gate: &mut Vec<u8>) -> bool {
+        if gate.is_empty() {
+            return true;
+        }
+        let ok = send_downlink(sess, sid, gate);
+        gate.clear();
+        ok
+    }
+
+    enum DownlinkRead {
+        Data(usize),
+        Eof,
+        Error,
+        Quiet,
+    }
+
+    async fn run_job(sess: &Session, job: &Job) {
         let sid = job.sid;
-        let mut sock = match Socket::builder()
-            .secure_transport(SecureTransport::Off) // the client's TLS runs end to end
-            .allow_half_open(false)
-            .connect(job.host.to_string(), job.port)
-        {
-            Ok(s) => s,
-            Err(e) => {
-                fail(sess, sid, &e.to_string());
+        let mut replay = Vec::new();
+        let mut proxy_attempts = 0u32;
+        let mut use_proxy = false;
+
+        loop {
+            let (host, port) = if use_proxy {
+                let Some(proxy) = sess.cfg.pyip.as_ref() else {
+                    break;
+                };
+                (proxy.host.as_str(), proxy.port)
+            } else {
+                (job.host.as_ref(), job.port)
+            };
+
+            let requested_dials = if use_proxy { 1 } else { CONCURRENT_DIALS };
+            let mut dials = 0;
+            while dials < requested_dials && sess.limits.reserve() {
+                dials += 1;
+            }
+            if dials == 0 {
+                sess.close_stream(sid, REASON_THROTTLED);
                 return;
             }
-        };
+            let attempt = run_attempt(sess, job, host, port, dials, &replay).await;
+            match attempt.end {
+                End::Cancelled => return,
+                End::Idle => {
+                    sess.close_stream(sid, REASON_DATA_TIMEOUT);
+                    return;
+                }
+                End::Eof | End::Error if !attempt.confirmed && attempt.replayable => {
+                    replay = attempt.replay;
+                    if sess.cfg.pyip.is_none() {
+                        close_attempt(sess, sid, attempt.end, attempt.error.as_deref());
+                        return;
+                    }
+                    if proxy_attempts >= PYIP_RETRIES {
+                        close_attempt(sess, sid, attempt.end, attempt.error.as_deref());
+                        return;
+                    }
+                    use_proxy = true;
+                    proxy_attempts += 1;
+                    if let Some(proxy) = sess.cfg.pyip.as_ref() {
+                        ::worker::console_log!(
+                            "[wisp] retry {}/{} via PYIP {}:{}",
+                            proxy_attempts,
+                            PYIP_RETRIES,
+                            proxy.host,
+                            proxy.port
+                        );
+                    }
+                }
+                End::Eof | End::Error => {
+                    close_attempt(sess, sid, attempt.end, attempt.error.as_deref());
+                    return;
+                }
+            }
+        }
 
-        // connect() is lazy: wait for opened() under the timeout.
-        let opened = race(sock.opened(), race(cancelled(job), sleep_ms(CONNECT_TIMEOUT_MS))).await;
-        match opened {
-            Either::Left(Ok(_)) => {}
+        sess.close_stream(sid, REASON_NETWORK_ERROR);
+    }
+
+    fn close_attempt(sess: &Session, sid: u32, end: End, error: Option<&str>) {
+        let reason = match (end, error) {
+            (End::Error, Some(message)) => {
+                if errors::is_subrequest_limit(message) {
+                    sess.limits.start_drain("subrequest budget exhausted");
+                }
+                errors::map(message)
+            }
+            (End::Error, None) => REASON_NETWORK_ERROR,
+            _ => REASON_VOLUNTARY,
+        };
+        sess.close_stream(sid, reason);
+    }
+
+    enum DialError {
+        Error(String),
+        Cancelled,
+    }
+
+    async fn dial_once(job: &Job, host: &str, port: u16) -> Result<Socket, DialError> {
+        let mut sock = Socket::builder()
+            .secure_transport(SecureTransport::Off) // the client's TLS runs end to end
+            .allow_half_open(false)
+            .connect(connect_host(host), port)
+            .map_err(|e| DialError::Error(e.to_string()))?;
+        match race(
+            sock.opened(),
+            race(cancelled(job), sleep_ms(DIAL_TIMEOUT_MS)),
+        )
+        .await
+        {
+            Either::Left(Ok(_)) => Ok(sock),
             Either::Left(Err(e)) => {
-                fail(sess, sid, &e.to_string());
                 close_socket(&mut sock).await;
-                return;
+                Err(DialError::Error(e.to_string()))
             }
             Either::Right(Either::Left(())) => {
                 close_socket(&mut sock).await;
-                return;
+                Err(DialError::Cancelled)
             }
             Either::Right(Either::Right(())) => {
-                sess.close_stream(sid, REASON_TIMEOUT);
                 close_socket(&mut sock).await;
-                return;
+                Err(DialError::Error("connect timed out".to_string()))
             }
         }
+    }
 
-        if !job.replay.is_empty() && sock.write_all(&job.replay).await.is_err() {
-            sess.close_stream(sid, REASON_NETWORK_ERROR);
+    async fn dial_socket(
+        job: &Job,
+        host: &str,
+        port: u16,
+        attempts: u32,
+    ) -> Result<Socket, DialError> {
+        let attempts = attempts.max(1);
+        if attempts == 1 {
+            return dial_once(job, host, port).await;
+        }
+        let mut first = Box::pin(dial_once(job, host, port));
+        let mut second = Box::pin(dial_once(job, host, port));
+        match select(first.as_mut(), second.as_mut()).await {
+            Either::Left((Ok(sock), _)) => Ok(sock),
+            Either::Left((Err(DialError::Cancelled), _)) => Err(DialError::Cancelled),
+            Either::Left((Err(first_error), _)) => match second.await {
+                Ok(sock) => Ok(sock),
+                Err(DialError::Cancelled) => Err(DialError::Cancelled),
+                Err(DialError::Error(_)) => Err(first_error),
+            },
+            Either::Right((Ok(sock), _)) => Ok(sock),
+            Either::Right((Err(DialError::Cancelled), _)) => Err(DialError::Cancelled),
+            Either::Right((Err(second_error), _)) => match first.await {
+                Ok(sock) => Ok(sock),
+                Err(DialError::Cancelled) => Err(DialError::Cancelled),
+                Err(DialError::Error(_)) => Err(second_error),
+            },
+        }
+    }
+
+    async fn run_attempt(
+        sess: &Session,
+        job: &Job,
+        host: &str,
+        port: u16,
+        dials: u32,
+        initial_replay: &[u8],
+    ) -> Attempt {
+        let sid = job.sid;
+        let mut sock = match dial_socket(job, host, port, dials).await {
+            Ok(sock) => sock,
+            Err(DialError::Error(error)) => {
+                return Attempt {
+                    end: End::Error,
+                    replay: initial_replay.to_vec(),
+                    confirmed: false,
+                    replayable: initial_replay.len() <= PYIP_REPLAY_LIMIT,
+                    error: Some(error),
+                };
+            }
+            Err(DialError::Cancelled) => {
+                return Attempt {
+                    end: End::Cancelled,
+                    replay: Vec::new(),
+                    confirmed: false,
+                    replayable: false,
+                    error: None,
+                };
+            }
+        };
+
+        if !initial_replay.is_empty() && sock.write_all(initial_replay).await.is_err() {
             close_socket(&mut sock).await;
-            return;
+            return Attempt {
+                end: End::Error,
+                replay: initial_replay.to_vec(),
+                confirmed: false,
+                replayable: initial_replay.len() <= PYIP_REPLAY_LIMIT,
+                error: Some("initial replay write failed".to_string()),
+            };
         }
 
         let (mut rd, mut wr) = tokio::io::split(sock);
+        let confirmed = Cell::new(false);
+        let replayable = Cell::new(initial_replay.len() <= PYIP_REPLAY_LIMIT);
+        let pending = RefCell::new(initial_replay.to_vec());
         let last = Cell::new(now_ms());
         let end = {
             let c2u = async {
                 loop {
-                    let Some(p) = sess.next_packet(job).await else {
+                    let Some((batch, sizes)) = next_uplink_batch(sess, job).await else {
                         return End::Cancelled;
                     };
-                    if wr.write_all(&p).await.is_err() {
+                    if wr.write_all(&batch).await.is_err() {
+                        if !confirmed.get() {
+                            remember_replay(&pending, &replayable, &batch);
+                        }
+                        for size in sizes {
+                            sess.ack(sid, size);
+                        }
                         return End::Error;
                     }
-                    sess.ack(sid, p.len());
+                    for size in sizes {
+                        sess.ack(sid, size);
+                    }
+                    if !confirmed.get() {
+                        remember_replay(&pending, &replayable, &batch);
+                    }
                     last.set(now_ms());
                 }
             };
             let u2c = async {
-                let mut pkt = vec![0u8; codec::HEADER_LEN + MAX_DATA_PAYLOAD];
-                codec::write_header(&mut pkt, PKT_DATA, sid);
+                let mut read_buf = vec![0u8; DOWNLINK_READ_CHUNK];
+                let mut gate = Vec::with_capacity(DOWNLINK_PACK_LIMIT);
+                let mut quiet_rounds = 0u32;
+                let mut bytes_since_yield = 0usize;
                 loop {
-                    match rd.read(&mut pkt[codec::HEADER_LEN..]).await {
-                        Ok(0) => return End::Eof,
-                        Ok(n) => {
-                            if !sess.send_stream_packet(sid, &pkt[..codec::HEADER_LEN + n]) {
+                    if !wait_downlink_room(sess, job).await {
+                        return End::Cancelled;
+                    }
+                    let step = if gate.is_empty() {
+                        match rd.read(&mut read_buf).await {
+                            Ok(0) => DownlinkRead::Eof,
+                            Ok(n) => DownlinkRead::Data(n),
+                            Err(_) => DownlinkRead::Error,
+                        }
+                    } else {
+                        match race(rd.read(&mut read_buf), sleep_ms(1)).await {
+                            Either::Left(Ok(0)) => DownlinkRead::Eof,
+                            Either::Left(Ok(n)) => DownlinkRead::Data(n),
+                            Either::Left(Err(_)) => DownlinkRead::Error,
+                            Either::Right(()) => DownlinkRead::Quiet,
+                        }
+                    };
+                    match step {
+                        DownlinkRead::Quiet => {
+                            quiet_rounds += 1;
+                            if gate.len() < DOWNLINK_LOW_WATER
+                                && quiet_rounds < DOWNLINK_QUIET_ROUNDS
+                            {
+                                continue;
+                            }
+                            if !flush_downlink_gate(sess, sid, &mut gate) {
                                 return End::Cancelled;
                             }
-                            last.set(now_ms());
-                            yield_now().await;
+                            quiet_rounds = 0;
                         }
-                        Err(_) => return End::Error,
+                        DownlinkRead::Data(n) => {
+                            if !confirmed.replace(true) {
+                                pending.borrow_mut().clear();
+                            }
+                            let chunk = &read_buf[..n];
+                            if n >= DOWNLINK_PACK_LIMIT {
+                                if !flush_downlink_gate(sess, sid, &mut gate) {
+                                    return End::Cancelled;
+                                }
+                                for piece in chunk.chunks(DOWNLINK_PACK_LIMIT) {
+                                    if !send_downlink(sess, sid, piece) {
+                                        return End::Cancelled;
+                                    }
+                                }
+                            } else {
+                                if gate.len() + n > DOWNLINK_PACK_LIMIT
+                                    && !flush_downlink_gate(sess, sid, &mut gate)
+                                {
+                                    return End::Cancelled;
+                                }
+                                gate.extend_from_slice(chunk);
+                                if gate.len() >= DOWNLINK_PACK_LIMIT
+                                    || DOWNLINK_PACK_LIMIT - gate.len() < DOWNLINK_TAIL
+                                {
+                                    if !flush_downlink_gate(sess, sid, &mut gate) {
+                                        return End::Cancelled;
+                                    }
+                                }
+                            }
+                            quiet_rounds = 0;
+                            last.set(now_ms());
+                            bytes_since_yield += n;
+                            if bytes_since_yield >= DOWNLINK_YIELD_BYTES {
+                                bytes_since_yield = 0;
+                                yield_now().await;
+                            }
+                        }
+                        DownlinkRead::Eof => {
+                            if !flush_downlink_gate(sess, sid, &mut gate) {
+                                return End::Cancelled;
+                            }
+                            return End::Eof;
+                        }
+                        DownlinkRead::Error => {
+                            if !flush_downlink_gate(sess, sid, &mut gate) {
+                                return End::Cancelled;
+                            }
+                            return End::Error;
+                        }
                     }
                 }
             };
@@ -2157,8 +1527,8 @@ pub mod connect_head {
                     if quiet >= STREAM_IDLE_MS {
                         return End::Idle;
                     }
-                    // Under pressure (raw jobs waiting for a head) a silent stream yields early.
-                    if quiet >= PRESSURE_IDLE_MS && !sess.pool.connect_rx.is_empty() {
+                    // Under pressure (jobs waiting for a head) a silent stream yields early.
+                    if quiet >= PRESSURE_IDLE_MS && !sess.jobs.connect_rx.is_empty() {
                         return End::Idle;
                     }
                     sleep_ms((STREAM_IDLE_MS - quiet).min(1_000)).await;
@@ -2168,34 +1538,31 @@ pub mod connect_head {
                 Either::Left(e) | Either::Right(Either::Left(e)) | Either::Right(Either::Right(e)) => e,
             }
         };
-        match end {
-            End::Eof => sess.close_stream(sid, REASON_VOLUNTARY),
-            End::Error => sess.close_stream(sid, REASON_NETWORK_ERROR),
-            End::Idle => sess.close_stream(sid, REASON_DATA_TIMEOUT),
-            End::Cancelled => {} // inbound CLOSE or session gone: close silently
-        }
         let mut sock = rd.unsplit(wr);
         close_socket(&mut sock).await;
-    }
-
-    fn fail(sess: &Session, sid: u32, msg: &str) {
-        if errors::is_subrequest_limit(msg) {
-            sess.limits.start_drain("subrequest budget exhausted");
+        Attempt {
+            end,
+            replay: if confirmed.get() || !replayable.get() {
+                Vec::new()
+            } else {
+                pending.into_inner()
+            },
+            confirmed: confirmed.get(),
+            replayable: replayable.get(),
+            error: None,
         }
-        sess.close_stream(sid, errors::map(msg));
     }
 }
 
 // ---------------------------------------------------------------------------------------------
 #[cfg(test)]
 mod tests {
+    use super::connect_head;
     use super::codec::*;
     use super::consts::*;
     use super::errors;
-    use super::fetch_head::http_in::{self, Chunked, ChunkErr, Framing, Head, Plan};
     use super::limits::Limits;
     use super::session::{continue_due, policy};
-    use super::sniff::{classify, Verdict};
 
     #[test]
     fn handshake_continue_bytes() {
@@ -2205,28 +1572,12 @@ mod tests {
     #[test]
     fn packet_layout_little_endian() {
         assert_eq!(close_packet(0x0102_0304, 0x48), vec![0x04, 4, 3, 2, 1, 0x48]);
-        assert_eq!(data_packet(7, b"hi"), vec![0x02, 7, 0, 0, 0, b'h', b'i']);
         let f = decode(&[0x01, 9, 0, 0, 0, 1, 0x50, 0x00, b'a']).unwrap();
         assert_eq!((f.kind, f.sid), (0x01, 9));
         let c = decode_connect(f.payload).unwrap();
         assert_eq!((c.stream_type, c.port, c.host), (1, 80, &b"a"[..]));
         assert!(decode(&[1, 2, 3, 4]).is_none());
         assert!(decode_connect(&[1, 80, 0]).is_none());
-        assert_eq!(chunk_packet(1, b"abc"), [&[2u8, 1, 0, 0, 0][..], b"3\r\nabc\r\n"].concat());
-    }
-
-    #[test]
-    fn sniffing() {
-        assert_eq!(classify(b"GET / HTTP/1.1"), Verdict::Http);
-        assert_eq!(classify(b"OPTIONS "), Verdict::Http);
-        assert_eq!(classify(b"PO"), Verdict::NeedMore);
-        assert_eq!(classify(b"CONNECT x:443"), Verdict::Raw);
-        assert_eq!(classify(b"CONN"), Verdict::NeedMore);
-        assert_eq!(classify(&[0x16, 0x03, 0x01, 0x02, 0x00]), Verdict::Raw);
-        // A TLS ClientHello full of 0x0a bytes must never be treated as HTTP.
-        assert_eq!(classify(&[0x16, 0x03, 0x01, b'\n', b'\n', 0x0a]), Verdict::Raw);
-        assert_eq!(classify(b"SSH-2.0-"), Verdict::Raw);
-        assert_eq!(classify(b"get / "), Verdict::Raw);
     }
 
     #[test]
@@ -2316,83 +1667,57 @@ mod tests {
         assert_eq!(errors::map("Network connection lost."), REASON_NETWORK_ERROR);
     }
 
-    fn parsed(raw: &[u8]) -> http_in::Parsed {
-        match http_in::parse_head(raw) {
-            Head::Complete(p) => p,
-            _ => panic!("expected complete head"),
-        }
+    #[test]
+    fn parses_pyip_endpoints() {
+        assert_eq!(parse_proxy_endpoint("proxy.example"), Some(ProxyEndpoint {
+            host: "proxy.example".into(),
+            port: 443,
+        }));
+        assert_eq!(parse_proxy_endpoint("proxy.example:8443"), Some(ProxyEndpoint {
+            host: "proxy.example".into(),
+            port: 8443,
+        }));
+        assert_eq!(parse_proxy_endpoint("proxy.example.tp2053"), Some(ProxyEndpoint {
+            host: "proxy.example.tp2053".into(),
+            port: 2053,
+        }));
+        assert_eq!(parse_proxy_endpoint("[2001:db8::1]"), Some(ProxyEndpoint {
+            host: "[2001:db8::1]".into(),
+            port: 443,
+        }));
+        assert_eq!(parse_proxy_endpoint("[2001:db8::1]:8443"), Some(ProxyEndpoint {
+            host: "[2001:db8::1]".into(),
+            port: 8443,
+        }));
+        assert_eq!(parse_proxy_endpoint("2001:db8::1"), Some(ProxyEndpoint {
+            host: "2001:db8::1".into(),
+            port: 443,
+        }));
+        assert_eq!(parse_proxy_endpoint(""), None);
     }
 
     #[test]
-    fn http_planning() {
-        let p = parsed(b"GET /a?b HTTP/1.1\r\nHost: x\r\n\r\n");
-        assert!(matches!(http_in::plan(&p), Plan::Fetch { framing: Framing::None, close: false, .. }));
-        let p = parsed(b"GET / HTTP/1.0\r\n\r\n");
-        assert!(matches!(http_in::plan(&p), Plan::Fetch { close: true, .. }));
-        let p = parsed(b"POST / HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello");
-        assert!(matches!(http_in::plan(&p), Plan::Fetch { framing: Framing::Length(5), .. }));
-        let p = parsed(b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\nExpect: 100-continue\r\n\r\n");
-        assert!(matches!(
-            http_in::plan(&p),
-            Plan::Fetch { framing: Framing::Chunked, expect_continue: true, .. }
-        ));
-        let p = parsed(b"GET /ws HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n");
-        assert!(matches!(http_in::plan(&p), Plan::Unsupported));
-        let p = parsed(b"POST / HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n");
-        assert!(matches!(http_in::plan(&p), Plan::Unsupported));
-        let p = parsed(b"POST / HTTP/1.1\r\nContent-Length: 2000000\r\n\r\n");
-        assert!(matches!(http_in::plan(&p), Plan::TooLarge));
-        let p = parsed(b"PROPFIND / HTTP/1.1\r\n\r\n");
-        assert!(matches!(http_in::plan(&p), Plan::Unsupported));
-        assert!(matches!(http_in::parse_head(b"GET / HTTP/1.1\r\nHost"), Head::Partial));
-        assert!(matches!(http_in::parse_head(&[0x16, 3, 1, 0, 0, b'\r', b'\n', b'\r', b'\n']), Head::Bad));
-    }
-
-    #[test]
-    fn urls() {
-        assert_eq!(http_in::build_url("example.com", 80, "/x?y"), "http://example.com/x?y");
-        assert_eq!(http_in::build_url("example.com", 443, "/"), "https://example.com/");
-        assert_eq!(http_in::build_url("2001:db8::1", 80, "/"), "http://[2001:db8::1]/");
-        assert_eq!(http_in::request_path("/a").as_deref(), Some("/a"));
-        assert_eq!(http_in::request_path("http://evil.com/a?b").as_deref(), Some("/a?b"));
-        assert_eq!(http_in::request_path("http://evil.com").as_deref(), Some("/"));
-        assert_eq!(http_in::request_path("*").as_deref(), Some("/"));
-        assert_eq!(http_in::request_path("evil.com:80"), None);
-    }
-
-    #[test]
-    fn chunked_decoding() {
-        let body = b"4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\nX-T: 1\r\n\r\nNEXT";
-        // feed byte by byte to exercise resumption
-        let mut d = Chunked::default();
-        let mut done = None;
-        for i in 1..=body.len() {
-            if let Some(n) = d.feed(&body[..i], 1024).unwrap() {
-                done = Some(n);
-                break;
-            }
-        }
-        assert_eq!(d.out, b"Wikipedia");
-        assert_eq!(&body[done.unwrap()..], b"NEXT");
-        let mut d = Chunked::default();
-        assert_eq!(d.feed(b"zz\r\n", 1024), Err(ChunkErr::Bad));
-        let mut d = Chunked::default();
-        assert_eq!(d.feed(b"800\r\n", 1024), Err(ChunkErr::TooLarge));
+    fn brackets_bare_ipv6_for_connect() {
+        assert_eq!(connect_head::connect_host("2001:db8::1"), "[2001:db8::1]");
+        assert_eq!(connect_head::connect_host("[2001:db8::1]"), "[2001:db8::1]");
+        assert_eq!(connect_head::connect_host("example.com"), "example.com");
     }
 
     #[test]
     fn config_clamps() {
         let c = super::Config::from_vars(|k| match k {
-            "FETCH_HEADS" => Some("9".into()),
             "CONNECT_HEADS" => Some("7".into()),
             "SUBREQUEST_SOFT_LIMIT" => Some("80".into()),
             "PATH_PREFIX" => Some("secret".into()),
+            "PYIP" => Some("proxy.example.tp2053".into()),
             _ => None,
         });
-        assert_eq!((c.fetch_heads, c.connect_heads, c.subrequest_soft), (4, 3, 49));
+        assert_eq!((c.connect_heads, c.subrequest_soft), (6, 49));
         assert_eq!(c.path_prefix, "/secret/");
-        let d = super::Config::default();
-        assert_eq!((d.fetch_heads, d.connect_heads, d.buffer_packets, d.subrequest_soft), (4, 2, 128, 47));
+        assert_eq!(c.pyip.unwrap().port, 2053);
+        let d = super::Config::from_vars(|_| None);
+        assert_eq!((d.connect_heads, d.buffer_packets, d.subrequest_soft), (6, 128, 47));
         assert_eq!(d.path_prefix, "/");
+        assert!(d.pyip.is_none());
     }
 }

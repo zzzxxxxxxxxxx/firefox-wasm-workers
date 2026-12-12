@@ -7,24 +7,37 @@ workers_dev = true
 [build]
 command = '''node -e "const {execSync} = require('child_process'), os = require('os'), path = require('path'); process.env.PATH = path.join(os.homedir(), '.cargo', 'bin') + path.delimiter + process.env.PATH; const run = (c) => execSync(c, { stdio: 'inherit' }); try { execSync('cargo --version', { stdio: 'ignore' }); } catch { run('curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'); } run('rustup target add wasm32-unknown-unknown'); run('cargo install -q worker-build'); run('worker-build --release');"'''
 
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["WispDo"]
+
+[durable_objects]
+bindings = [
+  { name = "WISP_DO", class_name = "WispDo" }
+]
+
 [observability]
 enabled = true
 
 # All tunables are optional strings; the Worker parses, clamps and defaults them.
 [vars]
-FETCH_HEADS = "4"             # 1-4
-CONNECT_HEADS = "2"           # 1-3 (at least 3 of the 6 connection tokens always stay usable by fetch)
+CONNECT_HEADS = "6"           # 1-6 concurrent raw TCP streams per WISP session
 STREAM_BUFFER_PACKETS = "128" # per-stream window advertised in CONTINUE
 SUBREQUEST_SOFT_LIMIT = "47"  # drain starts here (Free plan hard limit is 50)
 CPU_UNITS_SOFT = "16000"      # ~60% of the Free-plan kill point measured with test/calibrate.mjs (27-33k units)
 PATH_PREFIX = "/"             # paths must start with this and end with "/". For a secret prefix use
                               # `wrangler secret put PATH_PREFIX` and remove this line.
+REGION = "wnam"               # Durable Object location hint; fixed on first instance creation.
+DO_SHARDS = "2"               # 1 = one stable instance/IP; >1 = random shard per WebSocket.
+PYIP = "proxyip.us.cmliussss.net:443" # direct connect fallback; host:port or .tp<port>
 
 [previews.vars]
-FETCH_HEADS = "4"             # 1-4
-CONNECT_HEADS = "2"           # 1-3 (at least 3 of the 6 connection tokens always stay usable by fetch)
+CONNECT_HEADS = "6"           # 1-6 concurrent raw TCP streams per WISP session
 STREAM_BUFFER_PACKETS = "128" # per-stream window advertised in CONTINUE
 SUBREQUEST_SOFT_LIMIT = "47"  # drain starts here (Free plan hard limit is 50)
 CPU_UNITS_SOFT = "16000"      # ~60% of the Free-plan kill point measured with test/calibrate.mjs (27-33k units)
 PATH_PREFIX = "/"             # paths must start with this and end with "/". For a secret prefix use
                               # `wrangler secret put PATH_PREFIX` and remove this line.
+REGION = "wnam"               # Durable Object location hint; fixed on first instance creation.
+DO_SHARDS = "2"               # 1 = one stable instance/IP; >1 = random shard per WebSocket.
+PYIP = "proxyip.us.cmliussss.net:443" # direct connect fallback; host:port or .tp<port>

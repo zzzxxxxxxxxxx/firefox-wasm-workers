@@ -39,11 +39,11 @@ await R.test("GET http://httpbin.org/get", async () => {
   eq(JSON.parse(r.body.toString()).args.via, "epoxy", "echoed arg");
 });
 
-await R.test("gzip origin: decoded body, no stale Content-Encoding", async () => {
+await R.test("gzip origin: raw Content-Encoding is preserved and client decodes", async () => {
   const r = await request("http://httpbin.org/gzip");
   eq(r.status, 200, "status");
-  eq(r.get("content-encoding").length, 0, "content-encoding stripped");
-  eq(JSON.parse(r.body.toString()).gzipped, true, "body decoded");
+  eq(r.get("content-encoding")[0], "gzip", "content-encoding preserved");
+  eq(JSON.parse(r.body.toString()).gzipped, true, "client-decoded body");
 });
 
 await R.test("POST 100 KB body", async () => {
@@ -61,12 +61,12 @@ await R.test("manual redirect + two separate Set-Cookie headers", async () => {
   eq(r.get("set-cookie").length, 2, "set-cookie count");
 });
 
-await R.test("8 parallel requests (more than the 4 fetch heads)", async () => {
+await R.test("8 parallel requests (more than the 6 connect heads)", async () => {
   const rs = await Promise.all(Array.from({ length: 8 }, (_, i) => request(`http://httpbin.org/get?p=${i}`, { ms: 45000 })));
   rs.forEach((r, i) => eq(JSON.parse(r.body.toString()).args.p, String(i), `parallel ${i}`));
 });
 
-await R.test("10 MB plain-HTTP download (fetch head, chunked)", async () => {
+await R.test("10 MB plain-HTTP download", async () => {
   const t0 = Date.now();
   const r = await request("http://ping.online.net/10Mo.dat", { ms: 120000 });
   eq(r.status, 200, "status");
@@ -74,13 +74,13 @@ await R.test("10 MB plain-HTTP download (fetch head, chunked)", async () => {
   return `${((Date.now() - t0) / 1000).toFixed(1)} s`;
 }, { skip: QUICK });
 
-await R.test("HTTPS via passthrough to a non-Cloudflare host (www.google.com)", async () => {
+await R.test("HTTPS to a non-Cloudflare host (www.google.com)", async () => {
   const r = await request("https://www.google.com/", { ms: 30000 });
   assert([200, 301, 302].includes(r.status), "status " + r.status);
   return `status ${r.status}, ${r.body.length} bytes`;
 });
 
-await R.test("HTTPS 10 MB download via passthrough (proof.ovh.net)", async () => {
+await R.test("HTTPS 10 MB download (proof.ovh.net)", async () => {
   const t0 = Date.now();
   const r = await request("https://proof.ovh.net/files/10Mb.dat", { ms: 120000 });
   eq(r.status, 200, "status");
@@ -119,14 +119,18 @@ await R.test("session rotation: 1013 after the subrequest budget, then a fresh t
     let firstFail = null;
     for (let i = 0; i < 60 && firstFail === null; i++) {
       try {
-        const res = await withTimeout(e2.request(new URL(`http://httpbin.org/get?seq=${i}`), "GET", null, [], undefined), 30000, "seq");
+        const res = await withTimeout(
+          e2.request(new URL(`http://httpbin.org/get?seq=${i}`), "GET", null, [["connection", "close"]], undefined),
+          30000,
+          "seq"
+        );
         await new Response(res.body).arrayBuffer();
         ok++;
       } catch (e) {
         firstFail = i;
       }
     }
-    assert(ok >= 45 && ok <= 47, `requests before drain: ${ok}`);
+    assert(ok >= 22 && ok <= 24, `requests before drain with dual dial: ${ok}`);
     for (let i = 0; i < 50 && !closes.includes(1013); i++) await sleep(100);
     assert(closes.includes(1013), "server closed the session with 1013, got " + JSON.stringify(closes));
     let after;

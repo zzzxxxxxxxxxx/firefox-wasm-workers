@@ -3,10 +3,9 @@
 Two suites, both run with Node.js 22+ (they need the global `WebSocket`):
 
 * `wisp-raw.mjs` is a byte-level Wisp v1 client. It checks the handshake bytes, CONNECT validation and
-  close codes, UDP rejection, policy blocks, ignored frames, text-frame close, plain-HTTP framing
-  (chunked, keep-alive, HEAD, POST, `Expect`, cookies, gzip, 204), TLS passthrough, client CLOSE without
-  echo, CONTINUE flow control on a 12 MiB transfer, head queueing, the 47-subrequest drain with WebSocket
-  close `1013`, and URL rejection.
+  close codes, UDP rejection, policy blocks, ignored frames, text-frame close, raw HTTP/TLS passthrough,
+  PYIP replay, client CLOSE without echo, CONTINUE flow control on a 12 MiB transfer, connect-head
+  queueing, the 47-subrequest drain with WebSocket close `1013`, and URL rejection.
 * `epoxy-e2e.mjs` drives the real client, `@mercuryworkshop/epoxy-transport` 3.0.2 (`epoxy-tls`
   2.1.20-1, byte-identical to the attached tarball): HTTP GET/POST/gzip/cookies, parallel requests, 10 MB
   HTTP and HTTPS downloads, HTTPS to Cloudflare- and non-Cloudflare hosts, and session rotation.
@@ -20,6 +19,9 @@ node run.mjs dev                 # terminal 1: wrangler dev --local-protocol htt
 node run.mjs local               # terminal 2: both suites against wss://localhost:8787/
 WISP_URL=wss://wisp-rs.<sub>.workers.dev/ node run.mjs prod
 ```
+
+To exercise PYIP replay locally, start `run.mjs dev` with `--var PYIP:tcpbin.com:4242`, then run
+`PYIP_TEST=1 WISP_URL=wss://localhost:8787/ NODE_TLS_REJECT_UNAUTHORIZED=0 node wisp-raw.mjs --only=PYIP`.
 
 `calibrate.mjs` measures the CPU-unit count at which the platform kills a session. Upload a version with the
 meter lifted (`npx wrangler versions upload --var CPU_UNITS_SOFT:100000000`), run

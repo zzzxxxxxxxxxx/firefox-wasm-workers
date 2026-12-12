@@ -14,7 +14,6 @@ worker = "0.9.0"
 wasm-bindgen-futures = "0.4"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 async-channel = "2"
-httparse = { version = "1", default-features = false }
 tokio = { version = "1", default-features = false, features = ["io-util"] }
 console_error_panic_hook = "0.1"
 

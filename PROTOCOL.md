@@ -11,8 +11,8 @@ section 1. All multi-byte integers are little-endian.
 |---|---|---|---|
 | 1 | UDP support is mandatory | CONNECT with stream type `0x02` is answered with one CLOSE `0x48`; no state is created | Workers have no raw UDP |
 | 2 | Wisp v2 extensions | Not offered. The server speaks v1 only, ignores INFO (`0x05`) and any other unknown packet type | Scope |
-| 3 | Server opens any TCP destination | Ports 80/443 may be served with `fetch()` when the client sends plaintext HTTP (section 4) | Saves sockets; same bytes on the wire for the client |
-| 4 | Unlimited sessions | One WebSocket session = one Worker invocation, with 6 concurrent connections, 50 subrequests and the plan's CPU limit. The server drains and closes the WebSocket with `1013` before the limits are hit | Platform limits |
+| 3 | Server opens any TCP destination | Every stream uses raw `connect()`; an optional `PYIP` endpoint is retried when direct connect fails | Keeps bytes end-to-end and provides a network fallback |
+| 4 | Unlimited sessions | One WebSocket session = one Durable Object WebSocket event, with 6 concurrent connections, 50 subrequests and the plan's CPU limit. The server drains and closes the WebSocket with `1013` before the limits are hit | Platform limits |
 
 Everything else (packet layout, CONTINUE flow control, close reasons, the stream-0 CONTINUE handshake) is
 standard Wisp v1.2.
@@ -23,6 +23,10 @@ standard Wisp v1.2.
   `/`, so `wss://<host>/` and `wss://<host>/wisp/` both work. wsproxy-style `/<host>:<port>` paths get `404`.
 * `wss://` only. A plain `http`/`ws` request is refused with `426`, as is a request without
   `Upgrade: websocket`. No subprotocol is selected.
+* The Worker validates the request and forwards it to a named `WispDo` Durable Object. `REGION` supplies
+  the object location hint. With `DO_SHARDS=1` all WebSockets use one named instance; larger values
+  randomly select `wisp-<region>-<n>` shards. A Durable Object can own multiple concurrent WebSocket
+  sessions.
 * Every packet is one **binary** WebSocket message. A text message closes the WebSocket with `1003`.
   Messages shorter than 5 bytes are ignored.
 * The first message the server sends is `CONTINUE(stream 0, buffer_remaining = 128)`:
@@ -54,8 +58,8 @@ Checked in this order, each failure answered with exactly one CLOSE and no strea
 
 * Client → server: appended to that stream's own FIFO. DATA for an unknown or closed stream is ignored.
   More than 128 queued packets or 4 MiB queued bytes means the client overran its window → `0x49`.
-* Server → client: at most 16 KiB of payload per packet. There is no Wisp window in this direction; the
-  server yields between chunks and never buffers a whole response.
+* Server → client: at most 32 KiB of payload per packet. There is no Wisp window in this direction; the
+  server aggregates small reads and applies WebSocket `bufferedAmount` backpressure.
 
 ### CONTINUE (server → client)
 
@@ -66,13 +70,13 @@ more than `128 − queued`. Client CONTINUEs are ignored.
 
 ### CLOSE
 
-`reason: u8`. A client CLOSE cancels the stream at once (aborts the fetch / closes the socket) and is never
+`reason: u8`. A client CLOSE cancels the stream at once (closes the socket) and is never
 echoed. The server sends at most one CLOSE per stream and no DATA after it.
 
 | Reason | When the server sends it |
 |---|---|
-| `0x02` | Upstream EOF, or a normal end (`Connection: close`, HTTP/1.0, local 413/431/400/501 replies) |
-| `0x03` | Read/write error, or a fetch failing mid-body (a truncated chunked body can't be repaired) |
+| `0x02` | Upstream EOF |
+| `0x03` | Read/write error after downstream data was received |
 | `0x41` | Malformed CONNECT, bad port or hostname |
 | `0x42` | DNS failure / no route |
 | `0x43` | Socket open timeout (10 s) or queue wait timeout (15 s) |
@@ -85,35 +89,28 @@ echoed. The server sends at most one CLOSE per stream and no DATA after it.
 
 ## 4. How streams are served
 
-* **Ports 80 and 443** are sniffed: the server waits (up to 2 s, without spending anything) for the
-  stream's first bytes.
-  * A plaintext request (`GET `, `POST `, `PUT `, `HEAD `, `DELETE `, `OPTIONS `, `PATCH `) is served with
-    `fetch()`. The URL comes from the **CONNECT** host and port (`https` for 443), never from the `Host`
-    header. Hop-by-hop headers are dropped and redirects are not followed (`redirect: manual`). Request
-    bodies are Content-Length or chunked (decoded), up to 1 MiB (`413` beyond). `Expect: 100-continue` is
-    answered locally. The response is HTTP/1.1 with the real status and reason, every `Set-Cookie` on its own
-    line, a decoded body (no stale `Content-Encoding`), and `Transfer-Encoding: chunked` framing (HEAD keeps
-    the upstream `Content-Length`; 1xx/204/304 have no body). Keep-alive works: each further request on the
-    stream is a new `fetch()`, served strictly in order, and an idle keep-alive stream holds no head.
-  * Anything else is passed through raw with `connect()` (`secureTransport: "off"`): TLS records
-    (`16 03 …`, which is what epoxy-tls and libcurl.js send, because they run TLS inside the client),
-    `CONNECT`, WebSocket `Upgrade`, unknown protocols, or nothing at all within 2 s. Every byte already
-    received is replayed first.
-* **Any other port** is passed through raw with `connect()`.
+* Every TCP port is passed through raw with `connect()` (`secureTransport: "off"`). The client's HTTP,
+  TLS, WebSocket and application bytes are never parsed or rewritten.
+* Direct connect is attempted first with two parallel dials and a 1 s timeout. The first opened socket wins.
+  Client writes are coalesced up to 20 KiB; downlink reads 64 KiB and emits DATA packets up to 32 KiB.
+* If direct connect fails, or the socket ends/errors before any downstream byte was
+  received, the server retries through `PYIP` up to 3 times. Client bytes already sent on the failed
+  connection are replayed first, up to 256 KiB.
+* `PYIP` accepts `host`, `host:port`, bracketed IPv6, or a `.tp<port>` domain suffix. Missing or invalid
+  ports default to 443.
 
-**HTTPS to Cloudflare-fronted sites fails in production.** `connect()` may not open sockets to
-Cloudflare's own IP ranges, and the client's TLS can't be turned into a `fetch()`. Such streams end with
-CLOSE `0x48` (or `0x44`/`0x42`, depending on the runtime's error text). HTTPS to other hosts works. Nothing
-on the server side can fix this.
+**Direct HTTPS to Cloudflare-fronted sites is blocked in production.** `connect()` may not open sockets to
+Cloudflare's own IP ranges. With `PYIP` configured, these streams retry through the proxy endpoint; without
+it they end with CLOSE `0x48` (or `0x44`/`0x42`, depending on the runtime error text).
 
 ## 5. Limits (per WebSocket session)
 
 | Limit | Value | Behaviour |
 |---|---|---|
-| Concurrent outbound connections | 6 tokens | `fetch()` holds a token until response headers arrive; a raw socket holds one for its lifetime |
-| Heads | 4 fetch + 2 connect (`FETCH_HEADS` 1–4, `CONNECT_HEADS` 1–3) | Raw TCP concurrency equals `CONNECT_HEADS`; further raw streams wait in the queue |
-| Queues | 64 fetch / 32 connect | Full → `0x49`; waiting more than 15 s → `0x43` |
-| Subrequests | each `fetch()` and each `connect()` counts 1 | At 47 (`SUBREQUEST_SOFT_LIMIT`) the session drains |
+| Concurrent outbound connections | 6 | A connect head owns one raw socket for its lifetime |
+| Heads | 6 connect (`CONNECT_HEADS` 1–6) | TCP concurrency equals `CONNECT_HEADS`; further streams wait in the queue |
+| Queue | 32 connect jobs | Full → `0x49`; waiting more than 15 s → `0x43` |
+| Subrequests | each direct connect and each PYIP retry counts 1 | At 47 (`SUBREQUEST_SOFT_LIMIT`) the session drains |
 | CPU | deterministic "CPU units" (1 per packet, +1 per 4 KiB, +10 per HTTP head, +5 per job start) | At `CPU_UNITS_SOFT` the session drains |
 
 **Drain:** new CONNECTs and not-yet-started streams get `0x49`; active streams get up to 3 s to finish; then
