@@ -2,6 +2,8 @@
  <img src="./wisp-rs.svg" alt="Firefox-WASM Workers logo" width="200" />
  <h1><strong>Firefox-WASM Workers</strong></h1>
   <p><strong>Firefox in WebAssembly with a Rust Wisp/Durable Object backend</strong></p>
+
+ **English** | [简体中文](./README.zh.md)
 </div>
 
 ---
