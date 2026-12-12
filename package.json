@@ -1,0 +1,14 @@
+{
+  "name": "firefox-wasm-workers",
+  "version": "0.0.0",
+  "private": true,
+  "packageManager": "pnpm@9.12.0",
+  "scripts": {
+    "web:install": "pnpm --dir web install",
+    "web:dev": "pnpm --dir web --filter chrome-demo dev",
+    "web:build": "pnpm --dir web --filter chrome-demo build",
+    "web:test": "pnpm --dir web --filter gecko.js test",
+    "web:typecheck": "pnpm --dir web --filter gecko.js typecheck",
+    "worker:assets": "node scripts/package-firefox-web.mjs web/app/dist public"
+  }
+}
