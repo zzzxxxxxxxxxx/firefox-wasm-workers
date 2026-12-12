@@ -6,7 +6,7 @@
 mod worker;
 
 use ::worker::{
-    durable_object, event, Context, DurableObject, Env, Request, Response, Result, State,
+    durable_object, event, Context, DurableObject, Env, Fetcher, Request, Response, Result, State,
     WebSocketPair,
 };
 
@@ -98,6 +98,14 @@ fn validate_request(req: &Request, cfg: &worker::Config) -> Result<Option<Respon
     Ok(None)
 }
 
+fn wants_websocket(req: &Request) -> Result<bool> {
+    Ok(req
+        .headers()
+        .get("upgrade")?
+        .map(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("websocket")))
+        .unwrap_or(false))
+}
+
 fn serve_websocket(cfg: worker::Config) -> Result<Response> {
     // No Sec-WebSocket-Protocol is echoed, even if the client offers subprotocols.
     let pair = WebSocketPair::new()?;
@@ -138,6 +146,13 @@ impl DurableObject for WispDo {
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    // Non-WebSocket traffic is the Firefox-WASM application and its assets.
+    // The assets binding owns MIME types, ETags, ranges and the `_headers` rules.
+    if !wants_websocket(&req)? {
+        let assets = env.get_binding::<Fetcher>("ASSETS")?;
+        return assets.fetch_request(req).await;
+    }
+
     let cfg = config(&env);
     if let Some(response) = validate_request(&req, &cfg)? {
         return Ok(response);

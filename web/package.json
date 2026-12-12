@@ -1,0 +1,11 @@
+{
+  "name": "firefox-wasm-web",
+  "version": "0.0.0",
+  "private": true,
+  "packageManager": "pnpm@9.12.0",
+  "scripts": {
+    "build": "pnpm --filter chrome-demo build",
+    "dev": "pnpm --filter chrome-demo dev",
+    "typecheck": "pnpm --filter gecko.js typecheck"
+  }
+}

@@ -1,7 +1,7 @@
-name = "wisp-rs"
+name = "firefox-wasm-workers"
 main = "build/index.js"
 compatibility_date = "2026-11-25"
-# Serves wss://wisp-rs.<subdomain>.workers.dev/ (any path under PATH_PREFIX that ends in "/").
+# Serves the Firefox-WASM app at / and Wisp under PATH_PREFIX (default /wisp/).
 workers_dev = true
 
 [build]
@@ -16,6 +16,11 @@ bindings = [
   { name = "WISP_DO", class_name = "WispDo" }
 ]
 
+[assets]
+directory = "./public"
+binding = "ASSETS"
+run_worker_first = true
+
 [observability]
 enabled = true
 
@@ -24,7 +29,7 @@ enabled = true
 CONNECT_HEADS = "6"           # 1-6 concurrent raw TCP streams per WISP session
 STREAM_BUFFER_PACKETS = "128" # per-stream window advertised in CONTINUE
 SUBREQUEST_SOFT_LIMIT = "47"  # drain starts here (Free plan hard limit is 50)
-CPU_UNITS_SOFT = "16000"      # ~60% of the Free-plan kill point measured with test/calibrate.mjs (27-33k units)
+CPU_UNITS_SOFT = "16000"      # ~60% of the Free-plan kill point measured with tests/wisp/calibrate.mjs
 PATH_PREFIX = "/"             # paths must start with this and end with "/". For a secret prefix use
                               # `wrangler secret put PATH_PREFIX` and remove this line.
 REGION = "wnam"               # Durable Object location hint; fixed on first instance creation.
@@ -35,7 +40,7 @@ PYIP = "proxyip.us.cmliussss.net:443" # direct connect fallback; host:port or .t
 CONNECT_HEADS = "6"           # 1-6 concurrent raw TCP streams per WISP session
 STREAM_BUFFER_PACKETS = "128" # per-stream window advertised in CONTINUE
 SUBREQUEST_SOFT_LIMIT = "47"  # drain starts here (Free plan hard limit is 50)
-CPU_UNITS_SOFT = "16000"      # ~60% of the Free-plan kill point measured with test/calibrate.mjs (27-33k units)
+CPU_UNITS_SOFT = "16000"      # ~60% of the Free-plan kill point measured with tests/wisp/calibrate.mjs
 PATH_PREFIX = "/"             # paths must start with this and end with "/". For a secret prefix use
                               # `wrangler secret put PATH_PREFIX` and remove this line.
 REGION = "wnam"               # Durable Object location hint; fixed on first instance creation.

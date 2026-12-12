@@ -1,16 +1,15 @@
 <div align="center">
  <img src="./wisp-rs.svg" alt="wisp-rs logo" width="200" />
-  <h1><strong>wisp-rs</strong></h1>
-  <p><strong>Wisp v1.2 (TCP) for Cloudflare Workers, in Rust</strong></p>
+ <h1><strong>Firefox-WASM Workers</strong></h1>
+  <p><strong>Firefox in WebAssembly with a Rust Wisp/Durable Object backend</strong></p>
 </div>
 
 ---
 
-**wisp-rs** is a [Wisp v1.2](https://github.com/MercuryWorkshop/wisp-protocol) server (by `@ading2210`)
-that runs in a Cloudflare Durable Object behind a Worker entry point. It carries many TCP streams over one
-`wss://` WebSocket, for clients such as [`epoxy-tls`](https://github.com/MercuryWorkshop/epoxy-tls) and
-[`libcurl.js`](https://github.com/MercuryWorkshop/libcurl-transport). The wire profile, including every
-deviation from Wisp v1.2, is in [PROTOCOL.md](./PROTOCOL.md).
+This repository combines the Firefox-WASM frontend with a
+[Wisp v1.2](https://github.com/MercuryWorkshop/wisp-protocol) server written in Rust. Visiting the Worker
+opens Firefox-WASM, and its tabs connect through the same origin's `/wisp/` endpoint into a Cloudflare
+Durable Object. The Wisp wire profile is in [docs/PROTOCOL.md](./docs/PROTOCOL.md).
 
 > [!WARNING]
 > Early-stage project. Read **Limitations** before relying on it.
@@ -20,6 +19,10 @@ deviation from Wisp v1.2, is in [PROTOCOL.md](./PROTOCOL.md).
 * **Worker → Durable Object routing.** The Worker validates the path and upgrade, then forwards the request
   to a named `WispDo` instance. The Durable Object owns the WebSocket session, stream table, connect
   queue, flow-control state and outbound sockets for its lifetime.
+
+* **Firefox-WASM frontend.** Non-WebSocket requests are served from Workers Static Assets. Visiting the
+  Worker root opens the Firefox-WASM Chrome demo, which connects back to the same origin's `/wisp/`
+  endpoint. The page and WISP transport therefore share one deployment and origin.
 
 * **Stable location and IP.** `REGION` is used as the Durable Object location hint. `DO_SHARDS=1` sends all
   WebSockets to one named instance for a stable egress; larger values randomly distribute new WebSockets
@@ -65,7 +68,7 @@ deviation from Wisp v1.2, is in [PROTOCOL.md](./PROTOCOL.md).
 7. **CPU.** Measured on a Free-plan account, the platform kills a session (abnormal close `1006`) after
    about 27k–33k CPU units, which is roughly 55–65 MiB relayed. `CPU_UNITS_SOFT = 16000` (about 60% of that)
    makes the session drain cleanly with `1013` at roughly 30–40 MiB instead. Raise it on Workers Paid and
-   re-measure with `test/calibrate.mjs`.
+   re-measure with `tests/wisp/calibrate.mjs`.
 
 ## Uses
 
@@ -76,13 +79,34 @@ Prerequisites: a Cloudflare account, Rust stable with `rustup target add wasm32-
 Node.js 22+.
 
 ```sh
-cd test && npm install            # installs wrangler (and the test clients)
+cd tests/wisp && npm install      # installs wrangler (and the test clients)
 npx wrangler login
-cd .. && npx --prefix test wrangler deploy
+cd ../.. && npx --prefix tests/wisp wrangler deploy
 ```
 
-The Worker is served at `wss://wisp-rs.<your-subdomain>.workers.dev/` (any path ending in `/`, for example
-`/wisp/`).
+The Worker is served at `https://firefox-wasm-workers.<your-subdomain>.workers.dev/`. The app uses
+`/wisp/` on the same origin.
+
+### Packaged Firefox-WASM frontend
+
+Build the Firefox-WASM Chrome demo first, then package it into the ignored `public/` asset directory:
+
+```sh
+cd web
+corepack pnpm --filter chrome-demo build
+cd ..
+node scripts/package-firefox-web.mjs web/app/dist public
+npx --prefix tests/wisp wrangler deploy
+```
+
+Cloudflare limits each Static Asset file to 25 MiB. The packaging script splits `gecko.wasm.zst` and
+`chrome-assets.tar.zst` into sub-20 MiB parts and writes `*.parts.json` manifests. The frontend detects
+those manifests and forwards each downloaded part through one ordered `ReadableStream`; it does not build
+an intermediate concatenated `Uint8Array`. `_headers` adds the COOP/COEP headers required by
+SharedArrayBuffer.
+
+`public/` is generated and intentionally ignored by Git. Re-run the packaging command after rebuilding
+Firefox-WASM.
 
 **Cloudflare Git builds (Workers Builds):** leave the dashboard's *Build command* **empty** and keep the
 default deploy command (`npx wrangler deploy`). The `[build]` command in `wrangler.toml` installs Rust with
@@ -113,8 +137,9 @@ build command that pins an old worker-build (for example `cargo install --locked
 
 ## Testing
 
-`test/` contains a byte-level Wisp conformance suite and an end-to-end suite that drives the real
-`@mercuryworkshop/epoxy-transport` 3.0.2 / `epoxy-tls` 2.1.20 client. See [test/README.md](./test/README.md).
+`tests/wisp/` contains a byte-level Wisp conformance suite and an end-to-end suite that drives the real
+`@mercuryworkshop/epoxy-transport` 3.0.2 / `epoxy-tls` 2.1.20 client. See
+[tests/wisp/README.md](./tests/wisp/README.md).
 `cargo test` runs the unit tests (codec, flow control, policy, limits, PYIP parsing).
 
 Developed by Sriail

@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const root = path.resolve(here, "..");
+const root = path.resolve(here, "../..");
 const [mode = "local", ...args] = process.argv.slice(2);
 const sep = process.platform === "win32" ? ";" : ":";
 
@@ -33,7 +33,7 @@ if (mode === "dev") {
     env.NODE_TLS_REJECT_UNAUTHORIZED = "0"; // wrangler's self-signed local certificate only
   } else if (mode === "prod") {
     if (!env.WISP_URL) {
-      console.error("Set WISP_URL, e.g. wss://wisp-rs.<subdomain>.workers.dev/");
+      console.error("Set WISP_URL, e.g. wss://firefox-wasm-workers.<subdomain>.workers.dev/");
       process.exit(2);
     }
     env.WISP_MODE = "prod";

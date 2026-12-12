@@ -1,0 +1,5 @@
+locale branding zh-CN zh-CN/locale/branding/
+locale browser zh-CN zh-CN/locale/browser/
+locale browser-region zh-CN zh-CN/locale/browser-region/
+locale devtools zh-CN zh-CN/locale/zh-CN/devtools/client/
+locale devtools-shared zh-CN zh-CN/locale/zh-CN/devtools/shared/

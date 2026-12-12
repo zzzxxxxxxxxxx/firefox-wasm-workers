@@ -1,4 +1,4 @@
-# wisp-rs tests
+# Wisp backend tests
 
 Two suites, both run with Node.js 22+ (they need the global `WebSocket`):
 
@@ -17,7 +17,7 @@ They use public endpoints: `httpbin.org`, `www.google.com`, `proof.ovh.net`, `pi
 npm install
 node run.mjs dev                 # terminal 1: wrangler dev --local-protocol https on :8787
 node run.mjs local               # terminal 2: both suites against wss://localhost:8787/
-WISP_URL=wss://wisp-rs.<sub>.workers.dev/ node run.mjs prod
+WISP_URL=wss://firefox-wasm-workers.<sub>.workers.dev/ node run.mjs prod
 ```
 
 To exercise PYIP replay locally, start `run.mjs dev` with `--var PYIP:tcpbin.com:4242`, then run
