@@ -6,7 +6,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"          # gecko.js (package root)
 PKG="$HERE"                                    # gecko.js
-ROOT="$(cd "$PKG/.." && pwd)"                  # repo root
+ROOT="$(cd "$PKG/../.." && pwd)"               # repo root
 SRC="$HERE/src"                                # C++ embedder sources (embed-*.cpp)
 LIB="$HERE/lib"                                # --js-library glue (wisp-net.js, provider-fs.js, ...)
 BUILD="$HERE/build"                            # generated artifacts (.o, staged libs, gre-stage, link.err)

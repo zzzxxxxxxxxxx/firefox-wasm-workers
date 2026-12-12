@@ -70,6 +70,29 @@ Durable Object. The Wisp wire profile is in [docs/PROTOCOL.md](./docs/PROTOCOL.m
    makes the session drain cleanly with `1013` at roughly 30–40 MiB instead. Raise it on Workers Paid and
    re-measure with `tests/wisp/calibrate.mjs`.
 
+## Building Firefox-WASM
+
+The pinned Firefox source is downloaded by the build harness rather than committed. Build the engine,
+gecko.js package, Chinese chrome assets, and split Worker static files with:
+
+```sh
+make worker-assets RELEASE=1
+```
+
+This requires the toolchain listed by the upstream Firefox-WASM build (emsdk 6.0.1, Rust 1.95 with
+`wasm32-unknown-emscripten`, Node/pnpm, LLVM/libclang, zstd and rsync). The full Gecko build is large:
+roughly 25 GiB of objdirs and a long optimized link.
+
+`.github/workflows/build-release.yml` performs this build on pushes to `main`, `v*` tags, and manual
+dispatches. It publishes:
+
+- `gecko.js-*.tar.gz`
+- `chrome-demo-*.tar.gz`
+- `firefox-wasm-workers-*.tar.gz` containing the packaged Worker static assets
+
+Generated `firefox/`, `emsdk/`, `obj-full-emscripten*/`, `web/**/dist`, wasm/zstd artifacts, and `public/`
+are ignored by Git.
+
 ## Uses
 
 

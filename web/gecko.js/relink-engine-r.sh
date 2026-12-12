@@ -19,7 +19,7 @@
 # link and finish the resource/chrome tiers). See the Makefile `build` target.
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"          # gecko.js (package root)
-ROOT="$(cd "$HERE/.." && pwd)"                 # repo root
+ROOT="$(cd "$HERE/../.." && pwd)"              # repo root
 OBJ="$ROOT/obj-full-emscripten"
 [ "${GECKO_RELEASE:-}" = "1" ] && OBJ="$ROOT/obj-full-emscripten-release"
 DISTBIN="$OBJ/dist/bin"

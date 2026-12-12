@@ -12,3 +12,8 @@ web/gecko.js/wasm/gecko.js
 web/gecko.js/wasm/gecko-assets.json
 web/app/public/chrome-assets.tar.zst
 web/app/public/chrome-assets.json
+firefox/
+emsdk/
+obj-full-emscripten*/
+obj-js-emscripten/
+.mozbuild/

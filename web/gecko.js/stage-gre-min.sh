@@ -36,7 +36,7 @@
 # KEPT.) Net: gecko.data 38M -> ~8M.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"          # gecko.js (package root)
-ROOT="$(cd "$HERE/.." && pwd)"                 # repo root
+ROOT="$(cd "$HERE/../.." && pwd)"              # repo root
 OBJ="$ROOT/obj-full-emscripten"
 [ "${GECKO_RELEASE:-}" = "1" ] && OBJ="$ROOT/obj-full-emscripten-release"
 SRC="$OBJ/dist/bin"
