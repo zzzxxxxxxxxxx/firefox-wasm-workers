@@ -1,5 +1,5 @@
 <div align="center">
- <img src="./wisp-rs.svg" alt="wisp-rs logo" width="200" />
+ <img src="./wisp-rs.svg" alt="Firefox-WASM Workers logo" width="200" />
  <h1><strong>Firefox-WASM Workers</strong></h1>
   <p><strong>Firefox in WebAssembly with a Rust Wisp/Durable Object backend</strong></p>
 </div>
@@ -46,8 +46,8 @@ Durable Object. The Wisp wire profile is in [docs/PROTOCOL.md](./docs/PROTOCOL.m
   deterministic CPU-unit meter tracks the 10 ms Free-plan CPU limit. Before either limit is reached the
   session drains and closes the WebSocket with code **1013**, and clients reconnect for a fresh budget.
   
-* **No UDP:** `CONNECT` with stream type UDP gets CLOSE `0x48`. If UDP support is on the 2027 bingo-card for
-* the Workerd runtime, a new pr will be made to add a udp slop.
+* **No UDP:** `CONNECT` with stream type UDP gets CLOSE `0x48`. UDP support can be added in a future PR if
+  the Workerd runtime starts supporting it.
 
 ## Limitations
 
@@ -55,17 +55,17 @@ Durable Object. The Wisp wire profile is in [docs/PROTOCOL.md](./docs/PROTOCOL.m
    Configure `PYIP` to retry those streams through a compatible proxy; without it they end with CLOSE
    `0x48`/`0x44`.
    
-3. **47 subrequests per WebSocket session** on the Free plan (each connect attempt, including a PYIP retry,
+2. **47 subrequests per WebSocket session** on the Free plan (each connect attempt, including a PYIP retry,
    counts as one). The session then closes with `1013`. **epoxy-tls 2.1.20 does not
    reconnect by itself.** Later requests fail with `MuxTaskEnded` until the app creates a new transport
    (for example by calling bare-mux `setTransport` again). Workers Paid raises the limit (set
    `SUBREQUEST_SOFT_LIMIT` to match your plan).
    
-5. **Raw TCP concurrency is `CONNECT_HEADS` (default 6, max 6).** Further streams
-   HTTPS host, queue. An idle raw stream is closed after 5 s when others are waiting, and after 60 s
-   otherwise.
+3. **Raw TCP concurrency is `CONNECT_HEADS` (default 6, max 6).** Further streams wait in the queue
+   until a connect head is free. An idle raw stream is closed after 5 s when others are waiting, and
+   after 60 s otherwise.
    
-7. **CPU.** Measured on a Free-plan account, the platform kills a session (abnormal close `1006`) after
+4. **CPU.** Measured on a Free-plan account, the platform kills a session (abnormal close `1006`) after
    about 27k–33k CPU units, which is roughly 55–65 MiB relayed. `CPU_UNITS_SOFT = 16000` (about 60% of that)
    makes the session drain cleanly with `1013` at roughly 30–40 MiB instead. Raise it on Workers Paid and
    re-measure with `tests/wisp/calibrate.mjs`.
@@ -76,6 +76,7 @@ The pinned Firefox source is downloaded by the build harness rather than committ
 gecko.js package, Chinese chrome assets, and split Worker static files with:
 
 ```sh
+make libxul RELEASE=1
 make worker-assets RELEASE=1
 ```
 
@@ -92,13 +93,10 @@ roughly 25 GiB of objdirs and a long optimized link.
 Generated `firefox/`, `emsdk/`, `obj-full-emscripten*/`, `web/**/dist`, wasm/zstd artifacts, and `public/`
 are ignored by Git.
 
-## Uses
-
-
 ## Deployment
 
-Prerequisites: a Cloudflare account, Rust stable with `rustup target add wasm32-unknown-unknown`, and
-Node.js 22+.
+Two deployment paths are supported: automatic deployment from GitHub using prebuilt Firefox-WASM assets,
+or a manual build and Wrangler deployment from source.
 
 ### Automatic deployment from GitHub
 
@@ -113,6 +111,20 @@ When the Firefox-WASM frontend changes, publish a new prebuilt release asset and
 The full Gecko build in `build-release.yml` is manual-only because it requires a large self-hosted
 runner. It is not part of normal deployment.
 
+### Manual deployment from source
+
+Prerequisites: a Cloudflare account and the toolchain listed under **Building Firefox-WASM**. From a
+clean checkout, build the engine and package the frontend before deploying:
+
+```sh
+make libxul RELEASE=1
+make worker-assets RELEASE=1
+```
+
+`make libxul` downloads the pinned Firefox source and performs the large Gecko build.
+`make worker-assets` builds the Chrome demo and writes the split static assets to `public/`. Then install
+Wrangler and deploy:
+
 ```sh
 cd tests/wisp && npm install      # installs wrangler (and the test clients)
 npx wrangler login
@@ -124,15 +136,8 @@ The Worker is served at `https://firefox-wasm-workers.<your-subdomain>.workers.d
 
 ### Packaged Firefox-WASM frontend
 
-Build the Firefox-WASM Chrome demo first, then package it into the ignored `public/` asset directory:
-
-```sh
-cd web
-corepack pnpm --filter chrome-demo build
-cd ..
-node scripts/package-firefox-web.mjs web/app/dist public
-npx --prefix tests/wisp wrangler deploy
-```
+`make worker-assets RELEASE=1` builds the Firefox-WASM Chrome demo and packages it into the ignored
+`public/` asset directory. It requires the `gecko.js` build produced by `make libxul RELEASE=1`.
 
 Cloudflare limits each Static Asset file to 25 MiB. The packaging script splits `gecko.wasm.zst` and
 `chrome-assets.tar.zst` into sub-20 MiB parts and writes `*.parts.json` manifests. The frontend detects
@@ -143,9 +148,21 @@ SharedArrayBuffer.
 `public/` is generated and intentionally ignored by Git. Re-run the packaging command after rebuilding
 Firefox-WASM.
 
-**Cloudflare Git builds (Workers Builds):** native Workers Builds cannot consume the ignored `public/`
-directory from this repository. Use the GitHub Actions deployment above instead. If deploying through the
-Cloudflare dashboard, package `public/` locally before starting the build.
+When changing the frontend bundled by automatic deployment, publish the new archive and update the
+release fields in `deploy.yml`:
+
+```sh
+tar -czf firefox-web-public-prebuilt.tar.gz -C . public
+sha256sum firefox-web-public-prebuilt.tar.gz
+gh release create prebuilt-wasm-v2 firefox-web-public-prebuilt.tar.gz
+```
+
+Update `PREBUILT_RELEASE_TAG` and `PREBUILT_SHA256` in `.github/workflows/deploy.yml`; update
+`PREBUILT_ASSET` as well if the archive filename changed.
+
+**Cloudflare Git builds (Workers Builds):** native Workers Builds are not supported by the current
+split-source layout because the generated `public/` directory is not committed. Use the GitHub Actions
+deployment above.
 
 ### Configuration (`wrangler.toml` `[vars]`, all optional)
 
@@ -155,7 +172,7 @@ Cloudflare dashboard, package `public/` locally before starting the build.
 | `STREAM_BUFFER_PACKETS` | 128 | per-stream window advertised in CONTINUE |
 | `SUBREQUEST_SOFT_LIMIT` | 47 | session drains at this many subrequests |
 | `CPU_UNITS_SOFT` | 16000 | session drains at this many CPU units (Free-plan calibration) |
-| `PATH_PREFIX` | `/` | required path prefix. Use `wrangler secret put PATH_PREFIX` for a secret path |
+| `PATH_PREFIX` | `/` | Wisp path prefix; leading/trailing slashes are added automatically. Use `wrangler secret put PATH_PREFIX` for a secret path |
 | `DEBUG_STATS` | off | `1` logs one stats line per session (subrequests and CPU units) |
 | `REGION` | `wnam` | Durable Object location hint: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `oc`, `afr`, `me` |
 | `DO_SHARDS` | 2 (1–64) | named Durable Object shards; `1` gives the most stable egress, larger values spread WebSockets |
@@ -165,8 +182,8 @@ Cloudflare dashboard, package `public/` locally before starting the build.
 
 | Client | Setting |
 |---|---|
-| `epoxy-tls` / `@mercuryworkshop/epoxy-transport` | `wisp: "wss://<host>/"` with `wisp_v2: false` |
-| `libcurl.js` | WebSocket URL `wss://<host>/` |
+| `epoxy-tls` / `@mercuryworkshop/epoxy-transport` | `wisp: "wss://<host>/wisp/"` with `wisp_v2: false` for the default prefix |
+| `libcurl.js` | WebSocket URL `wss://<host>/wisp/` for the default prefix |
 
 ## Testing
 
