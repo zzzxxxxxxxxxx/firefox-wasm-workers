@@ -5,9 +5,9 @@ name: build-and-release
 # to a GitHub Release. (embed-xul/ + embed-chrome/ are legacy stubs and are NOT built
 # here -- the maintained package is web/gecko.js/.)
 #
-# Releases: every main push replaces the rolling `latest` prerelease; bumping
-# web/gecko.js/package.json "version" on main also tags + publishes v<version>;
-# pushing a v* tag by hand still publishes a release for that tag.
+# Normal GitHub deployments use deploy.yml and the prebuilt-wasm-v1 release.
+# This expensive Gecko build is manual-only; dispatching it from main replaces
+# the rolling `latest` prerelease and can cut a versioned release.
 #
 # !!! HEAVY BUILD — READ FIRST !!!
 # A full Gecko->wasm build is enormous: ~26 GB objdir, a ~3.4 GB (relocatable) libxul.so,
@@ -28,9 +28,6 @@ name: build-and-release
 # WITHOUT engine LTO (LTO doesn't fit this runner — see above).
 
 on:
-  push:
-    branches: ['main']
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:

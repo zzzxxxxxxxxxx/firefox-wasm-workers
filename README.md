@@ -83,8 +83,7 @@ This requires the toolchain listed by the upstream Firefox-WASM build (emsdk 6.0
 `wasm32-unknown-emscripten`, Node/pnpm, LLVM/libclang, zstd and rsync). The full Gecko build is large:
 roughly 25 GiB of objdirs and a long optimized link.
 
-`.github/workflows/build-release.yml` performs this build on pushes to `main`, `v*` tags, and manual
-dispatches. It publishes:
+`.github/workflows/build-release.yml` performs this build only when manually dispatched. It publishes:
 
 - `gecko.js-*.tar.gz`
 - `chrome-demo-*.tar.gz`
@@ -100,6 +99,19 @@ are ignored by Git.
 
 Prerequisites: a Cloudflare account, Rust stable with `rustup target add wasm32-unknown-unknown`, and
 Node.js 22+.
+
+### Automatic deployment from GitHub
+
+Pushing to `main` triggers `.github/workflows/deploy.yml`. It downloads the tested
+`prebuilt-wasm-v1` release asset, verifies its SHA-256 and packaged part sizes, builds only the Rust
+Worker, then deploys with Wrangler. Normal pushes do not rebuild Gecko or WebAssembly.
+
+The workflow expects the repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
+When the Firefox-WASM frontend changes, publish a new prebuilt release asset and update
+`PREBUILT_RELEASE_TAG`, `PREBUILT_ASSET` and `PREBUILT_SHA256` in `deploy.yml`.
+
+The full Gecko build in `build-release.yml` is manual-only because it requires a large self-hosted
+runner. It is not part of normal deployment.
 
 ```sh
 cd tests/wisp && npm install      # installs wrangler (and the test clients)
@@ -131,11 +143,9 @@ SharedArrayBuffer.
 `public/` is generated and intentionally ignored by Git. Re-run the packaging command after rebuilding
 Firefox-WASM.
 
-**Cloudflare Git builds (Workers Builds):** leave the dashboard's *Build command* **empty** and keep the
-default deploy command (`npx wrangler deploy`). The `[build]` command in `wrangler.toml` installs Rust with
-rustup when `cargo` is missing and builds with a worker-build that matches the `worker` crate. A dashboard
-build command that pins an old worker-build (for example `cargo install --locked worker-build --version
-0.1.14`) fails with a wasm-bindgen schema mismatch (0.2.105 vs 0.2.130).
+**Cloudflare Git builds (Workers Builds):** native Workers Builds cannot consume the ignored `public/`
+directory from this repository. Use the GitHub Actions deployment above instead. If deploying through the
+Cloudflare dashboard, package `public/` locally before starting the build.
 
 ### Configuration (`wrangler.toml` `[vars]`, all optional)
 
