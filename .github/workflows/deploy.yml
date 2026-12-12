@@ -83,4 +83,4 @@ jobs:
         run: |
           test -n "$CLOUDFLARE_API_TOKEN"
           test -n "$CLOUDFLARE_ACCOUNT_ID"
-          npx --yes wrangler@4 deploy --config wrangler.toml
+          npx --yes wrangler@4 deploy --config wrangler.toml --keep-vars

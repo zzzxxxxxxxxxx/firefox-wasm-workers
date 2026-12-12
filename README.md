@@ -107,6 +107,8 @@ Pushing to `main` triggers `.github/workflows/deploy.yml`. It downloads the test
 Worker, then deploys with Wrangler. Normal pushes do not rebuild Gecko or WebAssembly.
 
 The workflow expects the repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
+It deploys with `--keep-vars`, so a `PATH_PREFIX` configured in the Cloudflare Dashboard is not reset
+during later GitHub deployments.
 When the Firefox-WASM frontend changes, publish a new prebuilt release asset and update
 `PREBUILT_RELEASE_TAG`, `PREBUILT_ASSET` and `PREBUILT_SHA256` in `deploy.yml`.
 
@@ -174,11 +176,16 @@ deployment above.
 | `STREAM_BUFFER_PACKETS` | 128 | per-stream window advertised in CONTINUE |
 | `SUBREQUEST_SOFT_LIMIT` | 47 | session drains at this many subrequests |
 | `CPU_UNITS_SOFT` | 16000 | session drains at this many CPU units (Free-plan calibration) |
-| `PATH_PREFIX` | `/` | Wisp path prefix; leading/trailing slashes are added automatically. Use `wrangler secret put PATH_PREFIX` for a secret path |
+| `PATH_PREFIX` | `/` | Hidden application prefix; leading/trailing slashes are added automatically. Leave unset for the public root, or configure it in the Cloudflare Dashboard / as a Secret |
 | `DEBUG_STATS` | off | `1` logs one stats line per session (subrequests and CPU units) |
 | `REGION` | `wnam` | Durable Object location hint: `wnam`, `enam`, `sam`, `weur`, `eeur`, `apac`, `oc`, `afr`, `me` |
 | `DO_SHARDS` | 2 (1–64) | named Durable Object shards; `1` gives the most stable egress, larger values spread WebSockets |
 | `PYIP` | `proxyip.us.cmliussss.net:443` | direct-connect fallback: host, `host:port`, or `.tp<port>` domain suffix |
+
+With the default `PATH_PREFIX=/`, the application is served at `/` and WISP at `/wisp/`. With a custom
+prefix such as `/secret/`, the application root is `/secret/`, WISP is `/secret/wisp/`, `/` returns an
+nginx welcome page, and every path outside `/secret/` returns an nginx-style 404. Static assets are
+served beneath the prefix while their internal paths are stripped before reading Workers Static Assets.
 
 ## Client compatibility
 

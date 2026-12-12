@@ -6,8 +6,8 @@
 mod worker;
 
 use ::worker::{
-    durable_object, event, Context, DurableObject, Env, Fetcher, Request, Response, Result, State,
-    WebSocketPair,
+    durable_object, event, Context, DurableObject, Env, Fetcher, Request, RequestInit, Response,
+    Result, State, WebSocketPair,
 };
 
 const DO_BINDING: &str = "WISP_DO";
@@ -15,6 +15,49 @@ const DEFAULT_REGION: &str = "wnam";
 const LOCATIONS: &[&str] = &[
     "wnam", "enam", "sam", "weur", "eeur", "apac", "oc", "afr", "me",
 ];
+
+const NGINX_WELCOME: &str = r#"<!DOCTYPE html>
+<html>
+<head>
+<title>Welcome to nginx!</title>
+<style>
+    body {
+        width: 35em;
+        margin: 0 auto;
+        font-family: Tahoma, Verdana, Arial, sans-serif;
+    }
+</style>
+</head>
+<body>
+<h1>Welcome to nginx!</h1>
+<p>If you see this page, the nginx web server is successfully installed and
+working. Further configuration is required.</p>
+
+<p>For online documentation and support please refer to
+<a href="http://nginx.org/">nginx.org</a>.<br/>
+Commercial support is available at
+<a href="http://nginx.com/">nginx.com</a>.</p>
+
+<p><em>Thank you for using nginx.</em></p>
+</body>
+</html>"#;
+
+const NGINX_404: &str = r#"<!DOCTYPE html>
+<html>
+<head><title>404 Not Found</title></head>
+<body>
+<center><h1>404 Not Found</h1></center>
+<hr><center>nginx</center>
+</body>
+</html>"#;
+
+#[derive(Debug, PartialEq, Eq)]
+enum HttpRoute {
+    Asset(String),
+    NginxWelcome,
+    RedirectToPrefix,
+    NginxNotFound,
+}
 
 #[event(start)]
 fn start() {
@@ -31,6 +74,47 @@ fn plain(status: u16, msg: &str, upgrade: bool) -> Result<Response> {
         h.set("connection", "Upgrade")?;
     }
     Ok(resp)
+}
+
+fn nginx_html(status: u16, body: &str) -> Result<Response> {
+    let mut resp = Response::ok(body)?.with_status(status);
+    let headers = resp.headers_mut();
+    headers.set("content-type", "text/html; charset=UTF-8")?;
+    headers.set("cache-control", "no-store")?;
+    headers.set("server", "nginx")?;
+    Ok(resp)
+}
+
+fn route_http_path(prefix: &str, path: &str) -> HttpRoute {
+    if prefix == "/" {
+        return HttpRoute::Asset(path.to_string());
+    }
+    if path == "/" {
+        return HttpRoute::NginxWelcome;
+    }
+    if path == prefix.trim_end_matches('/') {
+        return HttpRoute::RedirectToPrefix;
+    }
+    if let Some(rest) = path.strip_prefix(prefix) {
+        let asset_path = if rest.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{rest}")
+        };
+        return HttpRoute::Asset(asset_path);
+    }
+    HttpRoute::NginxNotFound
+}
+
+fn rewrite_asset_request(req: Request, path: String) -> Result<Request> {
+    let mut url = req.url()?;
+    url.set_path(&path);
+    let body = req.inner().body().map(Into::into);
+    let mut init = RequestInit::new();
+    init.with_method(req.method())
+        .with_headers(req.headers().clone())
+        .with_body(body);
+    Request::new_with_init(url.as_str(), &init)
 }
 
 fn config(env: &Env) -> worker::Config {
@@ -81,7 +165,7 @@ fn validate_request(req: &Request, cfg: &worker::Config) -> Result<Option<Respon
     // Wisp URL rule: the path ends with "/" (wsproxy-style /prefix/host:port paths are not served).
     let path = url.path();
     if !path.starts_with(cfg.path_prefix.as_str()) || !path.ends_with('/') {
-        return Ok(Some(plain(404, "Not Found\n", false)?));
+        return Ok(Some(nginx_html(404, NGINX_404)?));
     }
     let wants_ws = req
         .headers()
@@ -146,9 +230,31 @@ impl DurableObject for WispDo {
 
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
-    // Non-WebSocket traffic is the Firefox-WASM application and its assets.
-    // The assets binding owns MIME types, ETags, ranges and the `_headers` rules.
+    // With the default prefix, serve the application exactly as before. A hidden
+    // prefix turns the public root into an nginx welcome page, rejects every
+    // outside path as nginx 404, and serves the app beneath the prefix after
+    // stripping it from the assets request.
     if !wants_websocket(&req)? {
+        let cfg = config(&env);
+        if cfg.path_prefix != "/" {
+            let url = req.url()?;
+            match route_http_path(&cfg.path_prefix, url.path()) {
+                HttpRoute::NginxWelcome => return nginx_html(200, NGINX_WELCOME),
+                HttpRoute::NginxNotFound => return nginx_html(404, NGINX_404),
+                HttpRoute::RedirectToPrefix => {
+                    let mut target = url;
+                    target.set_path(&cfg.path_prefix);
+                    return Response::redirect_with_status(target, 302);
+                }
+                HttpRoute::Asset(path) => {
+                    let assets = env.get_binding::<Fetcher>("ASSETS")?;
+                    return assets
+                        .fetch_request(rewrite_asset_request(req, path)?)
+                        .await;
+                }
+            }
+        }
+        // The assets binding owns MIME types, ETags, ranges and the `_headers` rules.
         let assets = env.get_binding::<Fetcher>("ASSETS")?;
         return assets.fetch_request(req).await;
     }
@@ -179,5 +285,46 @@ mod tests {
     fn names_single_and_sharded_instances() {
         assert_eq!(instance_name("wnam", 0, 1), "wisp-wnam");
         assert_eq!(instance_name("apac", 3, 4), "wisp-apac-3");
+    }
+
+    #[test]
+    fn default_prefix_serves_all_assets_unchanged() {
+        assert_eq!(
+            route_http_path("/", "/"),
+            HttpRoute::Asset("/".to_string())
+        );
+        assert_eq!(
+            route_http_path("/", "/assets/index.js"),
+            HttpRoute::Asset("/assets/index.js".to_string())
+        );
+    }
+
+    #[test]
+    fn hidden_prefix_disguises_public_paths() {
+        assert_eq!(route_http_path("/secret/", "/"), HttpRoute::NginxWelcome);
+        assert_eq!(
+            route_http_path("/secret/", "/assets/index.js"),
+            HttpRoute::NginxNotFound
+        );
+        assert_eq!(
+            route_http_path("/secret/", "/secret"),
+            HttpRoute::RedirectToPrefix
+        );
+    }
+
+    #[test]
+    fn hidden_prefix_serves_application_beneath_prefix() {
+        assert_eq!(
+            route_http_path("/secret/", "/secret/"),
+            HttpRoute::Asset("/".to_string())
+        );
+        assert_eq!(
+            route_http_path("/secret/", "/secret/assets/index.js"),
+            HttpRoute::Asset("/assets/index.js".to_string())
+        );
+        assert_eq!(
+            route_http_path("/secret/", "/secret/wisp/"),
+            HttpRoute::Asset("/wisp/".to_string())
+        );
     }
 }

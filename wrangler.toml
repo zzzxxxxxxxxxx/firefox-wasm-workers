@@ -1,8 +1,11 @@
 name = "firefox-wasm-workers"
 main = "build/index.js"
 compatibility_date = "2026-11-25"
-# Serves the Firefox-WASM app at / and Wisp under PATH_PREFIX (default /wisp/).
+# With PATH_PREFIX=/ the app is served at / and Wisp at /wisp/. A non-default
+# prefix hides the public root and serves both beneath that prefix.
 workers_dev = true
+# Preserve Dashboard-managed variables (notably PATH_PREFIX) on every deploy.
+keep_vars = true
 
 [build]
 command = '''node -e "const {execSync} = require('child_process'), os = require('os'), path = require('path'); process.env.PATH = path.join(os.homedir(), '.cargo', 'bin') + path.delimiter + process.env.PATH; const run = (c) => execSync(c, { stdio: 'inherit' }); try { execSync('cargo --version', { stdio: 'ignore' }); } catch { run('curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal'); } run('rustup target add wasm32-unknown-unknown'); run('cargo install -q worker-build'); run('worker-build --release');"'''
@@ -30,8 +33,8 @@ CONNECT_HEADS = "6"           # 1-6 concurrent raw TCP streams per WISP session
 STREAM_BUFFER_PACKETS = "128" # per-stream window advertised in CONTINUE
 SUBREQUEST_SOFT_LIMIT = "47"  # drain starts here (Free plan hard limit is 50)
 CPU_UNITS_SOFT = "16000"      # ~60% of the Free-plan kill point measured with tests/wisp/calibrate.mjs
-PATH_PREFIX = "/"             # paths must start with this and end with "/". For a secret prefix use
-                              # `wrangler secret put PATH_PREFIX` and remove this line.
+# PATH_PREFIX is intentionally remote-managed (Dashboard/var or Secret) so a
+# GitHub deployment with --keep-vars cannot reset a hidden prefix to "/".
 REGION = "wnam"               # Durable Object location hint; fixed on first instance creation.
 DO_SHARDS = "2"               # 1 = one stable instance/IP; >1 = random shard per WebSocket.
 PYIP = "proxyip.us.cmliussss.net:443" # direct connect fallback; host:port or .tp<port>
@@ -41,8 +44,6 @@ CONNECT_HEADS = "6"           # 1-6 concurrent raw TCP streams per WISP session
 STREAM_BUFFER_PACKETS = "128" # per-stream window advertised in CONTINUE
 SUBREQUEST_SOFT_LIMIT = "47"  # drain starts here (Free plan hard limit is 50)
 CPU_UNITS_SOFT = "16000"      # ~60% of the Free-plan kill point measured with tests/wisp/calibrate.mjs
-PATH_PREFIX = "/"             # paths must start with this and end with "/". For a secret prefix use
-                              # `wrangler secret put PATH_PREFIX` and remove this line.
 REGION = "wnam"               # Durable Object location hint; fixed on first instance creation.
 DO_SHARDS = "2"               # 1 = one stable instance/IP; >1 = random shard per WebSocket.
 PYIP = "proxyip.us.cmliussss.net:443" # direct connect fallback; host:port or .tp<port>

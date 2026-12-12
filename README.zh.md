@@ -97,13 +97,14 @@ Wrangler 部署。
 
 ### 从 GitHub 自动部署
 
-推送到 `main` 会触发 `.github/workflows/deploy.yml`。它会下载已经测试过的 `prebuilt-wasm-v1`
+推送到 `main` 会触发 `.github/workflows/deploy.yml`。它会下载经过测试的 `prebuilt-wasm-v1`
 Release 资源，校验 SHA-256 和打包分片大小，只构建 Rust Worker，然后使用 Wrangler 部署。普通推送
 不会重新构建 Gecko 或 WebAssembly。
 
-workflow 需要仓库 Secret `CLOUDFLARE_API_TOKEN` 和 `CLOUDFLARE_ACCOUNT_ID`。Firefox-WASM 前端
-发生变化时，请发布新的预构建 Release 资源，并更新 `deploy.yml` 中的 `PREBUILT_RELEASE_TAG`、
-`PREBUILT_ASSET` 和 `PREBUILT_SHA256`。
+workflow 需要仓库 Secret `CLOUDFLARE_API_TOKEN` 和 `CLOUDFLARE_ACCOUNT_ID`。它使用
+`--keep-vars` 部署，因此后续 GitHub 部署不会把 Cloudflare Dashboard 中配置的 `PATH_PREFIX`
+重置为默认值。Firefox-WASM 前端发生变化时，请发布新的预构建 Release 资源，并更新 `deploy.yml`
+中的 `PREBUILT_RELEASE_TAG`、`PREBUILT_ASSET` 和 `PREBUILT_SHA256`。
 
 `build-release.yml` 中的完整 Gecko 构建只能手动触发，因为它需要大型 self-hosted runner，不属于
 普通部署流程。
@@ -164,11 +165,16 @@ Builds，因为生成的 `public/` 目录没有提交到仓库。请使用上文
 | `STREAM_BUFFER_PACKETS` | 128 | 在 CONTINUE 中声明的每条流窗口大小 |
 | `SUBREQUEST_SOFT_LIMIT` | 47 | 达到该子请求数时排空会话 |
 | `CPU_UNITS_SOFT` | 16000 | 达到该 CPU units 时排空会话（基于免费计划校准） |
-| `PATH_PREFIX` | `/` | Wisp 路径前缀；会自动补齐首尾斜杠。可使用 `wrangler secret put PATH_PREFIX` 设置隐藏路径 |
+| `PATH_PREFIX` | `/` | 隐藏应用前缀；会自动补齐首尾斜杠。留空时使用公开根路径，也可以在 Cloudflare Dashboard 中配置或设为 Secret |
 | `DEBUG_STATS` | 关闭 | `1` 表示每个会话记录一行统计信息（子请求数和 CPU units） |
 | `REGION` | `wnam` | Durable Object 位置提示：`wnam`、`enam`、`sam`、`weur`、`eeur`、`apac`、`oc`、`afr`、`me` |
 | `DO_SHARDS` | 2（1–64） | 命名 Durable Object 分片数；`1` 提供最稳定的出口，更大的值会分散 WebSocket |
 | `PYIP` | `proxyip.us.cmliussss.net:443` | 直连回退地址：主机名、`host:port`，或 `.tp<port>` 域名后缀 |
+
+使用默认值 `PATH_PREFIX=/` 时，应用位于 `/`，WISP 位于 `/wisp/`。设置自定义前缀（例如
+`/secret/`）后，应用根路径为 `/secret/`，WISP 为 `/secret/wisp/`；访问 `/` 会返回 nginx 欢迎页，
+访问 `/secret/` 之外的资源会返回 nginx 风格 404。静态资源通过该前缀访问，交给 Workers Static
+Assets 前会去掉 URL 中的前缀。
 
 ## 客户端兼容性
 
