@@ -103,7 +103,7 @@ or a manual build and Wrangler deployment from source.
 ### Automatic deployment from GitHub
 
 Pushing to `main` triggers `.github/workflows/deploy.yml`. It downloads the tested
-`prebuilt-wasm-v1` release asset, verifies its SHA-256 and packaged part sizes, builds only the Rust
+`prebuilt-wasm-v2` release asset, verifies its SHA-256 and packaged part sizes, builds only the Rust
 Worker, then deploys with Wrangler. Normal pushes do not rebuild Gecko or WebAssembly.
 
 The workflow expects the repository secrets `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID`.
@@ -158,7 +158,7 @@ release fields in `deploy.yml`:
 ```sh
 tar -czf firefox-web-public-prebuilt.tar.gz -C . public
 sha256sum firefox-web-public-prebuilt.tar.gz
-gh release create prebuilt-wasm-v2 firefox-web-public-prebuilt.tar.gz
+gh release create prebuilt-wasm-v3 firefox-web-public-prebuilt-v3.tar.gz
 ```
 
 Update `PREBUILT_RELEASE_TAG` and `PREBUILT_SHA256` in `.github/workflows/deploy.yml`; update
@@ -186,6 +186,12 @@ With the default `PATH_PREFIX=/`, the application is served at `/` and WISP at `
 prefix such as `/secret/`, the application root is `/secret/`, WISP is `/secret/wisp/`, `/` returns an
 nginx welcome page, and every path outside `/secret/` returns an nginx-style 404. Static assets are
 served beneath the prefix while their internal paths are stripped before reading Workers Static Assets.
+The frontend derives its default WISP endpoint from the current page and ignores stale same-origin values
+from a previous prefix. Empty WISP endpoint and pool fields automatically restore the page default and 16
+connections respectively.
+
+The packaged resource manifests include a content hash. Firefox downloads large WASM and Chrome assets
+into versioned Cache Storage, reuses them on later visits, and removes caches belonging to older builds.
 
 ## Client compatibility
 

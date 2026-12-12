@@ -97,7 +97,7 @@ Wrangler 部署。
 
 ### 从 GitHub 自动部署
 
-推送到 `main` 会触发 `.github/workflows/deploy.yml`。它会下载经过测试的 `prebuilt-wasm-v1`
+推送到 `main` 会触发 `.github/workflows/deploy.yml`。它会下载经过测试的 `prebuilt-wasm-v2`
 Release 资源，校验 SHA-256 和打包分片大小，只构建 Rust Worker，然后使用 Wrangler 部署。普通推送
 不会重新构建 Gecko 或 WebAssembly。
 
@@ -148,7 +148,7 @@ Cloudflare 限制每个静态资源文件最大为 25 MiB。打包脚本会把 `
 ```sh
 tar -czf firefox-web-public-prebuilt.tar.gz -C . public
 sha256sum firefox-web-public-prebuilt.tar.gz
-gh release create prebuilt-wasm-v2 firefox-web-public-prebuilt.tar.gz
+gh release create prebuilt-wasm-v3 firefox-web-public-prebuilt-v3.tar.gz
 ```
 
 更新 `.github/workflows/deploy.yml` 中的 `PREBUILT_RELEASE_TAG` 和 `PREBUILT_SHA256`；如果归档
@@ -175,6 +175,12 @@ Builds，因为生成的 `public/` 目录没有提交到仓库。请使用上文
 `/secret/`）后，应用根路径为 `/secret/`，WISP 为 `/secret/wisp/`；访问 `/` 会返回 nginx 欢迎页，
 访问 `/secret/` 之外的资源会返回 nginx 风格 404。静态资源通过该前缀访问，交给 Workers Static
 Assets 前会去掉 URL 中的前缀。
+
+前端会根据当前页面自动推导默认 WISP 地址，并忽略其他前缀遗留的同源旧值。WISP 地址和连接池输入框
+为空时会自动恢复当前页面的默认地址和 16 个连接。
+
+打包后的资源清单包含内容哈希。Firefox 会把大型 WASM 和 Chrome 资源写入按版本隔离的 Cache
+Storage，后续访问直接复用，并自动删除旧构建的缓存。
 
 ## 客户端兼容性
 

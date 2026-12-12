@@ -5,7 +5,7 @@ name: build-and-release
 # to a GitHub Release. (embed-xul/ + embed-chrome/ are legacy stubs and are NOT built
 # here -- the maintained package is web/gecko.js/.)
 #
-# Normal GitHub deployments use deploy.yml and the prebuilt-wasm-v1 release.
+# Normal GitHub deployments use deploy.yml and the prebuilt-wasm-v2 release.
 # This expensive Gecko build is manual-only; dispatching it from main replaces
 # the rolling `latest` prerelease and can cut a versioned release.
 #

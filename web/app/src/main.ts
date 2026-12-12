@@ -138,6 +138,22 @@ wispUrl.protocol = location.protocol === "https:" ? "wss:" : "ws:";
 let defaultWisp = wispUrl.href;
 const puterBranding = Boolean(import.meta.env.VITE_PUTER_BRANDING);
 
+// A hidden PATH_PREFIX and / share one origin and therefore one localStorage.
+// Ignore same-origin WISP values left over from a different application base,
+// while preserving explicit cross-origin endpoints.
+function isUsableSavedWisp(value: string): boolean {
+  try {
+    const endpoint = new URL(value, location.href);
+    // WHATWG treats https:// and wss:// as different origins even though they
+    // share the same application host. Compare host/port so same-site WISP
+    // endpoints are tied to the current path prefix.
+    if (endpoint.host !== location.host) return true;
+    return endpoint.pathname.startsWith(new URL(".", location.href).pathname);
+  } catch {
+    return false;
+  }
+}
+
 if (puterBranding) {
   await fetch("https://sensible-ship-8305.puter.work/")
     .then((r) => r.text())
@@ -150,6 +166,13 @@ if (puterBranding) {
 // are read once at init, WISP installs in preRun). Init only happens on the
 // Start click, so the controls are read (and persisted) right then -- no reload.
 const LS_KEY = "chrome-demo-opts";
+const DEFAULT_WISP_POOL = 16;
+function normalizeWispPool(raw: unknown): number {
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value <= 0) return DEFAULT_WISP_POOL;
+  return Math.min(16, Math.max(1, Math.trunc(value)));
+}
+
 interface Opts {
   gpu: boolean;
   jit: boolean;
@@ -157,11 +180,14 @@ interface Opts {
   wispPool: number;
 }
 const saved: Partial<Opts> = JSON.parse(localStorage.getItem(LS_KEY) || "{}");
+const savedWisp = typeof saved.wisp === "string" ? saved.wisp.trim() : "";
 const opts: Opts = {
   gpu: saved.gpu ?? true, // GPU acceleration on by default
   jit: saved.jit ?? false, // wasm JIT off by default (GECKO_NOWASMJIT set)
-  wisp: puterBranding ? defaultWisp : (saved.wisp ?? defaultWisp),
-  wispPool: saved.wispPool ?? 16,
+  wisp: puterBranding
+    ? defaultWisp
+    : (savedWisp && isUsableSavedWisp(savedWisp) ? savedWisp : defaultWisp),
+  wispPool: normalizeWispPool(saved.wispPool),
 };
 
 const gpuToggle = document.getElementById("opt-gpu") as HTMLInputElement;
@@ -178,14 +204,32 @@ jitToggle.checked = opts.jit;
 wispInput.value = opts.wisp;
 wispPoolInput.value = String(opts.wispPool);
 
+function normalizedWispPool(): number {
+  return normalizeWispPool(wispPoolInput.value);
+}
+
+function fillEmptyWispControls(): void {
+  if (!puterBranding && !wispInput.value.trim()) {
+    wispInput.value = defaultWisp;
+  }
+  if (!wispPoolInput.value.trim()) {
+    wispPoolInput.value = String(DEFAULT_WISP_POOL);
+  }
+}
+
+wispInput.addEventListener("focusout", fillEmptyWispControls);
+wispPoolInput.addEventListener("focusout", fillEmptyWispControls);
+
 // Read the current control values, persisting them for the next visit.
 function collectOpts(): Opts {
+  fillEmptyWispControls();
   const next: Opts = {
     gpu: gpuToggle.checked,
     jit: jitToggle.checked,
-    wisp: puterBranding ? defaultWisp : wispInput.value.trim(),
-    wispPool: Number(wispPoolInput.value) || 1,
+    wisp: puterBranding ? defaultWisp : wispInput.value.trim() || defaultWisp,
+    wispPool: normalizedWispPool(),
   };
+  wispPoolInput.value = String(next.wispPool);
   localStorage.setItem(LS_KEY, JSON.stringify(next));
   return next;
 }

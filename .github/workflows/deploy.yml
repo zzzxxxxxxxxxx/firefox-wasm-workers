@@ -1,7 +1,7 @@
 name: deploy
 
 # Normal deployments reuse the tested Firefox-WASM bundle from the fixed
-# prebuilt-wasm-v1 release. The expensive Gecko build is never run here.
+# prebuilt-wasm-v2 release. The expensive Gecko build is never run here.
 on:
   push:
     branches: ['main']
@@ -15,9 +15,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  PREBUILT_RELEASE_TAG: prebuilt-wasm-v1
-  PREBUILT_ASSET: firefox-web-public-prebuilt.tar.gz
-  PREBUILT_SHA256: ae7e810d30b2f1ca56da21c4ef83ab2f264e7d7f3aed3e972dc6e97e41e8814f
+  PREBUILT_RELEASE_TAG: prebuilt-wasm-v2
+  PREBUILT_ASSET: firefox-web-public-prebuilt-v2.tar.gz
+  PREBUILT_SHA256: 049e7288cf63e6f5129e7bc88618fae91362f48a7da635cdcc2d5761aa7db187
 
 jobs:
   deploy:
